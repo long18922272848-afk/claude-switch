@@ -5,7 +5,8 @@ using System.Windows.Forms;
 
 namespace ClaudeAccountSync
 {
-    enum PetState { Working, Packing, Syncing, Walking, Waiting, Error, Resting }
+    enum PetState { Working, Packing, Syncing, Walking, Waiting, Error, Resting, Alarm }
+    enum PetOutfit { None, Police, Soldier }
 
     // One resident, drawn in host coordinates by both the host and its cards. This lets the
     // sprite cross card boundaries without a top-level overlay or intercepting mouse clicks.
@@ -22,14 +23,23 @@ namespace ClaudeAccountSync
         { HomeId = id; TargetId = null; State = loggedIn ? PetState.Working : PetState.Waiting; Travel = 0; }
 
         public static void Desk(Graphics g, int x, int y, bool occupied, int frame)
-        { Desk(g, x, y, occupied, frame, null); }
+        { Desk(g, x, y, occupied, frame, null, false); }
 
         public static void Desk(Graphics g, int x, int y, bool occupied, int frame, PetInteraction interaction)
+        { Desk(g, x, y, occupied, frame, interaction, false); }
+
+        public static void Desk(Graphics g, int x, int y, bool occupied, int frame, PetInteraction interaction, bool alarm)
         {
             var save = g.Save();
             g.TranslateTransform(x, y); g.ScaleTransform(Theme.Dpi / 96f, Theme.Dpi / 96f);
+            float alarmFlash = alarm ? (float)(0.5 + 0.5 * Math.Sin(frame * 0.28)) : 0f;
             // A small pool of light belongs to the workstation, not to a floating overlay.
-            if (occupied)
+            if (alarm && occupied)
+            {
+                using (var glow = new SolidBrush(Color.FromArgb(16 + (int)(26 * alarmFlash), GuardVisuals.DangerInk)))
+                    g.FillEllipse(glow, 12, 2, 66, 36);
+            }
+            else if (occupied)
             {
                 float pulse = (float)(0.5 + 0.5 * Math.Sin(frame * 0.018));
                 using (var glow = new SolidBrush(Color.FromArgb(18 + (int)(pulse * 6), Theme.Accent)))
@@ -39,13 +49,29 @@ namespace ClaudeAccountSync
             Pixel(g, Theme.Line, 6, 31, 63, 3); Pixel(g, Theme.Line, 10, 34, 3, 9); Pixel(g, Theme.Line, 62, 34, 3, 9);
             Pixel(g, Theme.Dark ? Theme.Muted : Color.FromArgb(218, 195, 169), 6, 31, 63, 2);
             Pixel(g, Theme.Muted, 43, 11, 24, 17); Pixel(g, Theme.Surface, 45, 13, 20, 12);
-            Pixel(g, occupied ? Theme.AccentSoft : Theme.Hover, 46, 14, 18, 10);
-            int workBeat = frame % 180;
-            int textWidth = occupied ? 7 + Math.Min(6, workBeat / 18) : 9;
-            Pixel(g, occupied ? Theme.Accent : Theme.Line, 48, 17, textWidth, 2);
-            Pixel(g, Theme.Line, 48, 21, occupied ? 7 + Math.Min(5, workBeat / 24) : 13, 1);
-            if (occupied && workBeat < 124 && frame / 18 % 2 == 0)
-                Pixel(g, Theme.Muted, 49 + textWidth, 17, 1, 2);
+            if (alarm)
+            {
+                Color redScreen = Theme.Dark ? Color.FromArgb(88, 30, 26) : Color.FromArgb(244, 214, 208);
+                Pixel(g, redScreen, 46, 14, 18, 10);
+                Color alertInk = Color.FromArgb(165 + (int)(90 * alarmFlash), GuardVisuals.DangerInk);
+                // Pixel lock / warning bar on the monitor screen.
+                Pixel(g, alertInk, 53, 15, 4, 3);
+                Pixel(g, redScreen, 54, 16, 2, 2);
+                Pixel(g, alertInk, 52, 18, 6, 4);
+                Pixel(g, Theme.Surface, 54, 19, 2, 2);
+                Pixel(g, alertInk, 48, 22, 4, 1);
+                Pixel(g, alertInk, 58, 22, 4, 1);
+            }
+            else
+            {
+                Pixel(g, occupied ? Theme.AccentSoft : Theme.Hover, 46, 14, 18, 10);
+                int workBeat = frame % 180;
+                int textWidth = occupied ? 7 + Math.Min(6, workBeat / 18) : 9;
+                Pixel(g, occupied ? Theme.Accent : Theme.Line, 48, 17, textWidth, 2);
+                Pixel(g, Theme.Line, 48, 21, occupied ? 7 + Math.Min(5, workBeat / 24) : 13, 1);
+                if (occupied && workBeat < 124 && frame / 18 % 2 == 0)
+                    Pixel(g, Theme.Muted, 49 + textWidth, 17, 1, 2);
+            }
             Pixel(g, Theme.Muted, 53, 28, 4, 3);
             Pixel(g, Theme.Line, 36, 30, 15, 1);
             // Coffee and a tiny plant keep empty desks recognisable too.
@@ -59,9 +85,28 @@ namespace ClaudeAccountSync
             Pixel(g, Theme.Dark ? Theme.Muted : Color.FromArgb(143, 162, 133), 0, 20, 4, 3);
             Pixel(g, Theme.Dark ? Theme.Muted : Color.FromArgb(143, 162, 133), 4, 17, 4, 4);
             Pixel(g, Theme.AccentSoft, 0, 28, 8, 4);
-            if (occupied && cupOnDesk)
+            if (occupied && cupOnDesk && !alarm)
             {
                 Steam(g, 71, 21, frame, 58);
+            }
+            if (alarm)
+            {
+                // Flashing red alarm beacon on the upper-right wall of the workstation tile.
+                float haloR = 8f + 5.5f * alarmFlash;
+                using (var beaconGlow = new SolidBrush(Color.FromArgb(26 + (int)(54 * alarmFlash), GuardVisuals.DangerInk)))
+                    g.FillEllipse(beaconGlow, 71f - haloR, 2f - haloR, haloR * 2f, haloR * 2f);
+                Pixel(g, Theme.Muted, 67, 4, 8, 2);
+                Color domeColor = Theme.Mix(Color.FromArgb(165, 48, 36), GuardVisuals.DangerInk, alarmFlash);
+                Color coreColor = Theme.Mix(GuardVisuals.DangerInk, Color.FromArgb(255, 238, 224), alarmFlash * 0.75f);
+                Pixel(g, domeColor, 68, 0, 6, 4);
+                Pixel(g, coreColor, 69, 1, 4, 2);
+                if (alarmFlash > 0.45f)
+                {
+                    Color ray = Color.FromArgb((int)(180 * alarmFlash), GuardVisuals.DangerInk);
+                    Pixel(g, ray, 65, -1, 2, 1);
+                    Pixel(g, ray, 70, -3, 2, 2);
+                    Pixel(g, ray, 75, -1, 2, 1);
+                }
             }
             g.Restore(save);
         }
@@ -152,6 +197,9 @@ namespace ClaudeAccountSync
         { Sprite(g, x, y, state, frame, faceLeft, null); }
 
         public static void Sprite(Graphics g, float x, float y, PetState state, int frame, bool faceLeft, PetInteraction interaction)
+        { Sprite(g, x, y, state, frame, faceLeft, interaction, PetOutfit.None); }
+
+        public static void Sprite(Graphics g, float x, float y, PetState state, int frame, bool faceLeft, PetInteraction interaction, PetOutfit outfit)
         {
             PetReaction reaction = interaction == null ? PetReaction.None : interaction.Reaction;
             int reactionFrame = interaction == null ? 0 : interaction.ReactionFrame;
@@ -161,16 +209,23 @@ namespace ClaudeAccountSync
             var save = g.Save();
             g.TranslateTransform(x, y); g.ScaleTransform(Theme.Dpi / 96f, Theme.Dpi / 96f);
             bool walk = state == PetState.Walking;
-            bool bag = walk || state == PetState.Packing || state == PetState.Syncing;
+            bool alarm = state == PetState.Alarm;
+            bool bag = outfit == PetOutfit.None && (walk || state == PetState.Packing || state == PetState.Syncing);
+            bool soldier = outfit == PetOutfit.Soldier;
+            bool soldierPull = soldier && alarm;
+            bool rifleSlung = soldier && (alarm || state == PetState.Resting);
+            bool rifleInHand = soldier && !rifleSlung;
             int step = frame / 7 % 2;
+            int flail = frame / 4 % 2;
             int workBeat = frame % 180;
             bool thinking = state == PetState.Working && workBeat >= 124 && workBeat < 166;
             int restBeat = frame % 240, restActivity = frame / 240 % 3;
             if (reaction == PetReaction.Tea) { restActivity = 0; restBeat = 90 + (int)(reactionFrame * 1.1f); }
-            int bob = walk ? step : state == PetState.Resting && restActivity == 2 && restBeat >= 80 && restBeat < 160 ? 1 : 0;
+            int jitterX = alarm ? ((frame / 2) % 4 == 1 ? 1 : (frame / 2) % 4 == 3 ? -1 : 0) : 0;
+            int bob = alarm ? (frame / 4 % 2) : (walk ? step : state == PetState.Resting && restActivity == 2 && restBeat >= 80 && restBeat < 160 ? 1 : 0);
             using (var shadow = new SolidBrush(Color.FromArgb(24, Theme.Ink))) g.FillEllipse(shadow, 2, 31, bag ? 53 : 34, 5);
             if (faceLeft) { g.TranslateTransform(34, 0); g.ScaleTransform(-1, 1); }
-            g.TranslateTransform(0, -bob);
+            g.TranslateTransform(jitterX, -bob);
             if (reaction == PetReaction.Pat && reactionFrame < 18)
                 g.TranslateTransform(0, -(float)Math.Sin(reactionFrame / 18.0 * Math.PI) * 2.3f);
             var body = Color.FromArgb(218, 127, 91);
@@ -179,14 +234,23 @@ namespace ClaudeAccountSync
             var eye = Color.FromArgb(47, 39, 34);
             Pixel(g, body, 7, 8, 23, 19); Pixel(g, body, 3, 14, 5, 11);
             Pixel(g, light, 8, 8, 20, 3); Pixel(g, shade, 3, 23, 5, 3);
-            Pixel(g, body, 0, 21, 5, 5); Pixel(g, light, 0, 21, 3, 2);
+            if (alarm && !soldierPull)
+            {
+                // Left arm raised up and waving frantically.
+                Pixel(g, body, 0, 11 + flail * 2, 4, 6);
+                Pixel(g, light, 0, 11 + flail * 2, 3, 2);
+            }
+            else
+            {
+                Pixel(g, body, 0, 21, 5, 5); Pixel(g, light, 0, 21, 3, 2);
+            }
             bool sleeping = state == PetState.Resting && restActivity == 2;
             bool sipping = state == PetState.Resting && restActivity == 0 && restBeat >= 120 && restBeat < 154;
-            bool blink = frame % 160 >= 155 || sleeping || sipping;
-            int gaze = thinking ? -1 : (bag || (state == PetState.Waiting && frame % 220 < 130)) ? 1 : 0;
+            bool blink = !alarm && (frame % 160 >= 155 || sleeping || sipping);
+            int gaze = alarm ? (frame / 7 % 2 == 0 ? 1 : -1) : thinking ? -1 : (bag || (state == PetState.Waiting && frame % 220 < 130)) ? 1 : 0;
             if (state == PetState.Error) gaze = frame / 70 % 2 == 0 ? -1 : 0;
-            float gazeX = interaction == null ? gaze : blink ? 0 : interaction.LookX * (faceLeft ? -1 : 1);
-            float gazeY = interaction == null || blink ? 0 : interaction.LookY;
+            float gazeX = alarm || interaction == null ? gaze : blink ? 0 : interaction.LookX * (faceLeft ? -1 : 1);
+            float gazeY = alarm || interaction == null || blink ? 0 : interaction.LookY;
             if (reaction == PetReaction.Pat && reactionFrame < 35)
             {
                 Pixel(g, eye, 12, 16, 1, 1); Pixel(g, eye, 13, 15, 3, 1); Pixel(g, eye, 16, 16, 1, 1);
@@ -197,13 +261,24 @@ namespace ClaudeAccountSync
             {
                 Pixel(g, eye, 13 + gazeX, blink ? 17 : 15 + gazeY, 3, blink ? 1 : 4);
                 Pixel(g, eye, 24 + gazeX, blink ? 17 : 15 + gazeY, 3, blink ? 1 : 4);
+                if (alarm)
+                {
+                    // Worried upturned eyebrows and surprised open mouth.
+                    Pixel(g, shade, 12, 13, 3, 1); Pixel(g, shade, 15, 12, 2, 1);
+                    Pixel(g, shade, 23, 12, 2, 1); Pixel(g, shade, 25, 13, 3, 1);
+                }
             }
-            Pixel(g, light, 17, 23, 3, 2);
-            Pixel(g, body, 8 + (walk ? step * 2 : 0), 27, 4, 5);
-            Pixel(g, body, 18 - (walk ? step * 2 : 0), 27, 3, 5);
-            Pixel(g, body, 27 + (walk ? step : 0), 26, 3, 6);
-            Pixel(g, shade, 6 + (walk ? step * 2 : 0), 31, 6, 2);
-            Pixel(g, shade, 25 + (walk ? step : 0), 31, 5, 2);
+            if (alarm)
+                Pixel(g, eye, 17, 22, 4, 2);
+            else
+                Pixel(g, light, 17, 23, 3, 2);
+            int legShift = alarm ? flail : (walk ? step : 0);
+            Pixel(g, body, 8 + legShift * (alarm ? 1 : 2), 27, 4, 5);
+            Pixel(g, body, 18 - legShift * (alarm ? 1 : 2), 27, 3, 5);
+            Pixel(g, body, 27 + legShift, 26, 3, 6);
+            Pixel(g, shade, 6 + legShift * (alarm ? 1 : 2), 31, 6, 2);
+            Pixel(g, shade, 25 + legShift, 31, 5, 2);
+            DrawOutfit(g, outfit, rifleInHand, rifleSlung);
             if (state == PetState.Working)
             {
                 if (thinking)
@@ -263,7 +338,7 @@ namespace ClaudeAccountSync
                 Pixel(g, light, 35, 21 - reach, 3, 3);
                 if (walk) Pixel(g, body, 37, 18, 3, 5);
             }
-            if (state == PetState.Waiting)
+            if (state == PetState.Waiting && !rifleInHand)
             {
                 int waitBeat = frame % 220;
                 if (reaction == PetReaction.Wave) waitBeat = 132 + reactionFrame % 36;
@@ -287,6 +362,51 @@ namespace ClaudeAccountSync
                     Pixel(g, body, 4, 16, 4, 7); Pixel(g, light, 5, 13, 3, 4);
                 }
             }
+            if (alarm && !soldierPull)
+            {
+                // Right arm raised in panic.
+                Pixel(g, body, 30, 13 - flail * 2, 4, 6);
+                Pixel(g, light, 31, 13 - flail * 2, 3, 2);
+                // Sliding sweat drop at the temple.
+                int sweat = frame % 24;
+                int sweatAlpha = sweat < 18 ? 220 : Math.Max(0, 220 - (sweat - 18) * 35);
+                if (sweatAlpha > 0)
+                {
+                    float sy = 9 + sweat / 4f;
+                    Pixel(g, Color.FromArgb(sweatAlpha, 128, 196, 238), 29, sy, 2, 3);
+                    Pixel(g, Color.FromArgb(sweatAlpha, 225, 244, 255), 29, sy, 1, 1);
+                }
+                // Flashing red exclamation mark and shock sparks above head.
+                float exPulse = (float)(0.5 + 0.5 * Math.Sin(frame * 0.28));
+                int exAlpha = 145 + (int)(110 * exPulse);
+                Color exColor = Color.FromArgb(exAlpha, GuardVisuals.DangerInk);
+                Pixel(g, exColor, 17, 0, 2, 4);
+                Pixel(g, exColor, 17, 5, 2, 2);
+                if (exPulse > 0.4f)
+                {
+                    Color spark = Color.FromArgb((int)(185 * exPulse), GuardVisuals.DangerInk);
+                    Pixel(g, spark, 12, 2, 2, 1);
+                    Pixel(g, spark, 22, 2, 2, 1);
+                }
+            }
+            else if (soldierPull)
+            {
+                // Sentry reaches out and pulls the checkpoint lever down.
+                Pixel(g, body, 29, 20, 6, 3);
+                Pixel(g, light, 33, 20, 3, 2);
+                Pixel(g, body, 33, 22, 3, 4);
+                float exPulse = (float)(0.5 + 0.5 * Math.Sin(frame * 0.28));
+                int exAlpha = 145 + (int)(110 * exPulse);
+                Color exColor = Color.FromArgb(exAlpha, GuardVisuals.DangerInk);
+                Pixel(g, exColor, 17, 0, 2, 4);
+                Pixel(g, exColor, 17, 5, 2, 2);
+                if (exPulse > 0.4f)
+                {
+                    Color spark = Color.FromArgb((int)(185 * exPulse), GuardVisuals.DangerInk);
+                    Pixel(g, spark, 12, 2, 2, 1);
+                    Pixel(g, spark, 22, 2, 2, 1);
+                }
+            }
             if (reaction == PetReaction.Pat)
                 for (int i = 0; i < 2; i++)
                 {
@@ -299,6 +419,66 @@ namespace ClaudeAccountSync
                     Pixel(g, heart, hx + 2, hy + 4, 3, 1); Pixel(g, heart, hx + 3, hy + 5, 1, 1);
                 }
             g.Restore(save);
+        }
+
+        static void DrawOutfit(Graphics g, PetOutfit outfit, bool rifleInHand, bool rifleSlung)
+        {
+            if (outfit == PetOutfit.Police)
+            {
+                var navy = Color.FromArgb(40, 62, 110);
+                var navyDark = Color.FromArgb(26, 40, 76);
+                var navyLight = Color.FromArgb(70, 96, 150);
+                var visor = Color.FromArgb(34, 34, 42);
+                var gold = Color.FromArgb(222, 180, 80);
+                var goldLight = Color.FromArgb(250, 224, 150);
+                Pixel(g, navy, 8, 3, 21, 5);
+                Pixel(g, navyLight, 9, 3, 19, 1);
+                Pixel(g, navyDark, 7, 8, 23, 2);
+                Pixel(g, visor, 19, 10, 13, 1);
+                Pixel(g, gold, 16, 4, 4, 3);
+                Pixel(g, goldLight, 17, 5, 2, 1);
+                Pixel(g, navyDark, 7, 25, 23, 2);
+                Pixel(g, gold, 17, 25, 3, 2);
+            }
+            else if (outfit == PetOutfit.Soldier)
+            {
+                var olive = Color.FromArgb(108, 124, 72);
+                var oliveDark = Color.FromArgb(74, 88, 50);
+                var oliveLight = Color.FromArgb(140, 156, 98);
+                var khaki = Color.FromArgb(170, 160, 110);
+                Pixel(g, olive, 9, 1, 19, 3);
+                Pixel(g, olive, 7, 3, 23, 6);
+                Pixel(g, oliveLight, 11, 2, 10, 1);
+                Pixel(g, oliveDark, 12, 5, 3, 2);
+                Pixel(g, oliveDark, 22, 4, 4, 2);
+                Pixel(g, khaki, 17, 6, 3, 1);
+                Pixel(g, oliveDark, 5, 9, 27, 2);
+                Pixel(g, oliveDark, 8, 11, 1, 9);
+                Pixel(g, oliveDark, 29, 11, 1, 9);
+                Pixel(g, olive, 7, 24, 23, 3);
+                Pixel(g, oliveDark, 10, 25, 4, 2);
+                Pixel(g, oliveDark, 22, 25, 4, 2);
+
+                var metal = Color.FromArgb(58, 62, 68);
+                var metalLight = Color.FromArgb(96, 102, 110);
+                var wood = Color.FromArgb(128, 88, 54);
+                var body = Color.FromArgb(218, 127, 91);
+                var light = Color.FromArgb(238, 161, 123);
+                if (rifleInHand)
+                {
+                    Pixel(g, metal, 31, 3, 2, 17);
+                    Pixel(g, metalLight, 31, 3, 1, 2);
+                    Pixel(g, metal, 29, 12, 2, 3);
+                    Pixel(g, wood, 30, 20, 4, 7);
+                    Pixel(g, body, 28, 17, 5, 3);
+                    Pixel(g, light, 29, 17, 3, 1);
+                }
+                else if (rifleSlung)
+                {
+                    Pixel(g, metal, 5, 1, 2, 9);
+                    Pixel(g, wood, 4, 10, 3, 4);
+                }
+            }
         }
     }
 
@@ -427,8 +607,8 @@ namespace ClaudeAccountSync
             }
             TextRenderer.DrawText(g, Heading, titleFont, new Rectangle(Theme.S(18), Theme.S(14), Math.Max(0, Width - Theme.S(144)), Theme.S(23)), Theme.Ink, TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
             TextRenderer.DrawText(g, Detail, smallFont, new Rectangle(Theme.S(18), Theme.S(42), Width - Theme.S(36), Theme.S(19)), Theme.Muted, TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-            string stateText = State == PetState.Working ? "办公中" : State == PetState.Packing ? "准备中" : State == PetState.Syncing ? "同步中" : State == PetState.Walking ? "搬家中" : State == PetState.Resting ? "休息中" : State == PetState.Waiting ? "待确认" : "需留意";
-            Color stateColor = State == PetState.Working ? (Theme.Dark ? Color.FromArgb(151, 186, 153) : Color.FromArgb(82, 119, 88)) : Theme.Accent;
+            string stateText = State == PetState.Working ? "办公中" : State == PetState.Packing ? "准备中" : State == PetState.Syncing ? "同步中" : State == PetState.Walking ? "搬家中" : State == PetState.Resting ? "休息中" : State == PetState.Waiting ? "待确认" : State == PetState.Alarm ? "警报锁死" : "需留意";
+            Color stateColor = State == PetState.Working ? (Theme.Dark ? Color.FromArgb(151, 186, 153) : Color.FromArgb(82, 119, 88)) : State == PetState.Alarm ? GuardVisuals.DangerInk : Theme.Accent;
             RectangleF badge = new RectangleF(Width - Theme.S(106), Theme.S(14), Theme.S(88), Theme.S(24));
             using (var capsule = Theme.Round(badge, Theme.S(12)))
             using (var fill = new SolidBrush(Color.FromArgb(Theme.Dark ? 35 : 160, Theme.Surface))) g.FillPath(fill, capsule);

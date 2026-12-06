@@ -67,6 +67,9 @@ namespace ClaudeAccountSync
     class Instance
     {
         public int Pid;
+        public int ParentPid;
+        public DateTime StartedUtc;
+        public IntPtr LoginWindow;
         public string Dir; // null = default dir
         public string Exe;
     }
@@ -374,21 +377,24 @@ namespace ClaudeAccountSync
             return a != null && Profiles.Any(o => o != p && string.Equals(ActiveAccount(o), a, StringComparison.OrdinalIgnoreCase));
         }
 
-        // Learns account-to-email pairs from two local places, extracting only those two fields:
-        // the CLI's oauthAccount record, and the app's cached account object next to the active UUID.
+        // Prefer Claude's own profile response when the response UUID matches this signed-in profile.
         public void LearnIdentities()
         {
             lock (gate)
             {
-                bool changed = LearnFromCliConfig();
+                bool changed = false;
+                var verified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (Profile p in Profiles)
                 {
                     string a = ActiveAccount(p);
-                    if (a == null || EmailOf(a) != null) continue;
-                    string mail = EmailFromAppCache(p, a);
-                    if (mail == null) continue;
+                    if (a == null) continue;
+                    string mail = ClaudeHttpCache.AccountEmail(p, a);
+                    if (mail != null) verified.Add(a);
+                    if (mail == null && EmailOf(a) == null) mail = EmailFromAppCache(p, a);
+                    if (mail == null || !string.Equals(a, ActiveAccount(p), StringComparison.OrdinalIgnoreCase)) continue;
                     changed |= SetEmail(a, mail);
                 }
+                changed |= LearnFromCliConfig(verified);
                 if (changed) Save();
             }
         }
@@ -402,11 +408,11 @@ namespace ClaudeAccountSync
                 if (string.Equals(i.Email, mail, StringComparison.OrdinalIgnoreCase)) return false;
                 i.Email = mail;
             }
-            Log("identified " + account.Substring(0, 8) + " = " + mail);
+            Log("已核对账号邮箱");
             return true;
         }
 
-        bool LearnFromCliConfig()
+        bool LearnFromCliConfig(HashSet<string> verified)
         {
             foreach (string f in new[] { ClaudeDir.TrimEnd('\\') + ".json", IOPath.Combine(ClaudeDir, ".claude.json") })
             {
@@ -419,7 +425,8 @@ namespace ClaudeAccountSync
                     string part = t.Substring(at, Math.Min(2000, t.Length - at));
                     Match u = Regex.Match(part, "\"accountUuid\"\\s*:\\s*\"([0-9a-fA-F-]{36})\"");
                     Match m = Regex.Match(part, "\"emailAddress\"\\s*:\\s*\"([^\"]+)\"");
-                    if (u.Success && m.Success) return SetEmail(u.Groups[1].Value, m.Groups[1].Value);
+                    if (u.Success && m.Success && !verified.Contains(u.Groups[1].Value))
+                        return SetEmail(u.Groups[1].Value, m.Groups[1].Value);
                 }
                 catch (IOException) { }
             }
@@ -714,9 +721,25 @@ namespace ClaudeAccountSync
         }
     }
 
+    enum AccountOpenReason { ManualSwitch, AddAndLogin, ConfirmedRestart }
+
     static class App
     {
         static string Norm(string p) { return IOPath.GetFullPath(p).TrimEnd('\\'); }
+        // Electron helpers and the bundled Code CLI may also be named Claude.exe.
+        // Only the desktop executable can own a profile window or be a launch target.
+        static readonly Regex DesktopExecutable = new Regex(
+            @"\\(?:WindowsApps\\(?:Claude|Anthropic\.Claude)_[^\\]+\\app|AnthropicClaude(?:\\app-[^\\]+)?)\\Claude\.exe\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        static readonly Regex NonDesktopMode = new Regex(
+            @"(?:^|\s)--(?:type|ms-enable-electron-run-as-node|run-as-node|output-format|input-format|sdk-url|print)(?:=|\s|$)",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        internal static bool IsDesktopProcess(string exe, string command)
+        {
+            return !string.IsNullOrEmpty(exe) && !string.IsNullOrEmpty(command) &&
+                DesktopExecutable.IsMatch(exe) && !NonDesktopMode.IsMatch(command);
+        }
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd, int command);
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
@@ -727,19 +750,48 @@ namespace ClaudeAccountSync
         public static List<Instance> Instances()
         {
             var list = new List<Instance>();
-            using (var s = new ManagementObjectSearcher("SELECT ProcessId, CommandLine, ExecutablePath FROM Win32_Process WHERE Name='Claude.exe'"))
+            using (var s = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId, CreationDate, CommandLine, ExecutablePath FROM Win32_Process WHERE Name='Claude.exe'"))
             using (var all = s.Get())
                 foreach (ManagementObject m in all)
                     using (m)
                     {
                         string cmd = m["CommandLine"] as string, exe = m["ExecutablePath"] as string;
-                        if (cmd == null || exe == null || cmd.Contains("--type=")) continue;
-                        if (exe.IndexOf(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) < 0 && exe.IndexOf(@"\AnthropicClaude\", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        if (!IsDesktopProcess(exe, cmd)) continue;
                         Match d = Regex.Match(cmd, "(?:^|\\s)--user-data-dir(?:=|\\s+)(?:\"([^\"]+)\"|(\\S+))", RegexOptions.IgnoreCase);
                         string dir = !d.Success ? null : (d.Groups[1].Success ? d.Groups[1].Value : d.Groups[2].Value);
-                        list.Add(new Instance { Pid = Convert.ToInt32(m["ProcessId"]), Dir = dir, Exe = exe });
+                        var instance = new Instance { Pid = Convert.ToInt32(m["ProcessId"]), ParentPid = Convert.ToInt32(m["ParentProcessId"]), Dir = dir, Exe = exe };
+                        string created = m["CreationDate"] as string;
+                        if (!string.IsNullOrEmpty(created))
+                            try { instance.StartedUtc = ManagementDateTimeConverter.ToDateTime(created).ToUniversalTime(); }
+                            catch (ArgumentException) { }
+                            catch (FormatException) { }
+                        list.Add(instance);
                     }
             return list;
+        }
+
+        public static string ParentKind(Instance instance)
+        {
+            try
+            {
+                using (var parent = Process.GetProcessById(instance.ParentPid))
+                {
+                    if (parent.StartTime.ToUniversalTime() > instance.StartedUtc) return "未记录";
+                    switch (parent.ProcessName.ToLowerInvariant())
+                    {
+                        case "claudeaccountsync": case "claudeaccountsync.new": case "claude-switch": return "账号工作台";
+                        case "explorer": case "sihost": case "shellexperiencehost": case "startmenuexperiencehost": return "Windows 桌面";
+                        case "svchost": case "dllhost": case "runtimebroker": return "Windows 服务";
+                        case "claude": return "Claude";
+                        case "chrome": case "msedge": case "firefox": case "brave": return "浏览器";
+                        case "pwsh": case "powershell": case "cmd": case "windowsterminal": return "终端";
+                        default: return "其他程序";
+                    }
+                }
+            }
+            catch (ArgumentException) { return "未记录"; }
+            catch (InvalidOperationException) { return "未记录"; }
+            catch (System.ComponentModel.Win32Exception) { return "未记录"; }
         }
 
         public static bool Belongs(Instance i, Profile p)
@@ -775,9 +827,10 @@ namespace ClaudeAccountSync
             return File.Exists(local) ? local : null;
         }
 
-        public static void Launch(Profile p, string exe)
+        public static void Launch(Engine engine, Profile p, string exe, AccountOpenReason reason)
         {
             string leaf = IOPath.GetFileName(p.Dir.TrimEnd('\\'));
+            engine.Log("window launch requested: " + reason + " profile " + p.Id);
             if (p.IsRealDefault && leaf.StartsWith("claude_", StringComparison.OrdinalIgnoreCase))
             {
                 Process.Start("explorer.exe", @"shell:AppsFolder\Claude_" + leaf.Substring("claude_".Length) + "!Claude");
@@ -814,6 +867,27 @@ namespace ClaudeAccountSync
                 value.StartsWith(scheme + "://", StringComparison.OrdinalIgnoreCase);
         }
 
+        internal static bool IsLoginCallback(string value, string scheme)
+        {
+            if (!ValidCallback(value, scheme)) return false;
+            var uri = new Uri(value);
+            // The desktop client's sign-in handler accepts these three routes. Its chat, Code,
+            // connector and hotkey links are unrelated and must not activate an account.
+            int suffix = value.IndexOfAny(new[] { '?', '#' });
+            string route = suffix < 0 ? value : value.Substring(0, suffix);
+            if (!string.Equals(route, scheme + "://" + uri.Host + uri.AbsolutePath, StringComparison.OrdinalIgnoreCase)) return false;
+            if (uri.Host == "claude.ai" && uri.AbsolutePath == "/magic-link")
+            {
+                string[] pair = uri.Fragment.TrimStart('#').Split(':');
+                return pair.Length == 2 && pair.All(part => part.Length > 0);
+            }
+            string[] query = uri.Query.TrimStart('?').Split('&');
+            bool hasCode = query.Any(part => part.StartsWith("code=", StringComparison.Ordinal) && part.Length > 5);
+            if (uri.Host == "login" && uri.AbsolutePath == "/google-auth") return hasCode;
+            return uri.Host == "claude.ai" && uri.AbsolutePath == "/sso-callback" &&
+                (hasCode || query.Any(part => part.StartsWith("error=", StringComparison.Ordinal) && part.Length > 6));
+        }
+
         public static void ForwardCallback(Profile p, string exe, string value, string scheme)
         {
             if (!ValidCallback(value, scheme)) throw new ArgumentException("请粘贴完整的 " + scheme + ":// 授权链接。");
@@ -834,9 +908,9 @@ namespace ClaudeAccountSync
             throw new IOException("没有检测到所选账号的独立窗口，未确认切换成功。请重试或查看日志。");
         }
 
-        static IntPtr FindProfileWindow(Profile target, out int pid)
+        static IntPtr FindProfileWindow(Profile target, out Instance matched)
         {
-            pid = 0;
+            matched = null;
             // Refresh the command-line/profile mapping after sync; do not choose a window by its
             // shared Claude title or package identity, both of which can name a different account.
             foreach (Instance instance in Instances().Where(i => Belongs(i, target)))
@@ -849,13 +923,29 @@ namespace ClaudeAccountSync
                         IntPtr hwnd = process.MainWindowHandle;
                         uint owner;
                         if (hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out owner) != 0 && owner == (uint)instance.Pid)
-                        { pid = instance.Pid; return hwnd; }
+                        { matched = instance; return hwnd; }
                     }
                 }
                 catch (ArgumentException) { } // Process exited between the snapshots.
                 catch (InvalidOperationException) { }
             }
             return IntPtr.Zero;
+        }
+
+        internal static Instance OpenLoginWindow(Profile profile)
+        {
+            Instance matched;
+            IntPtr window = FindProfileWindow(profile, out matched);
+            if (matched != null) matched.LoginWindow = window;
+            return matched;
+        }
+
+        static IntPtr FindProfileWindow(Profile target, out int pid)
+        {
+            Instance matched;
+            IntPtr window = FindProfileWindow(target, out matched);
+            pid = matched == null ? 0 : matched.Pid;
+            return window;
         }
 
         static bool FocusProfileWindow(IntPtr hwnd, int pid)
@@ -872,14 +962,14 @@ namespace ClaudeAccountSync
             return false; // Windows can reject foreground activation; never label that a success.
         }
 
-        static void ActivateProfile(Profile target, string exe)
+        static void ActivateProfile(Engine engine, Profile target, string exe)
         {
             int pid;
             IntPtr hwnd = FindProfileWindow(target, out pid);
             if (hwnd == IntPtr.Zero)
             {
                 // A tray-only or not-yet-started instance still needs its normal launch path.
-                Launch(target, exe);
+                Launch(engine, target, exe, AccountOpenReason.ManualSwitch);
                 WaitForProfile(target);
                 for (int attempt = 0; attempt < 40 && hwnd == IntPtr.Zero; attempt++)
                 {
@@ -920,7 +1010,7 @@ namespace ClaudeAccountSync
             if (closeOthers && running.Count > 0) Thread.Sleep(2000); // let exit-time writes land before syncing
             SyncResult r = PrepareSwitch(e, target, targetRunning, progress);
             if (progress != null) progress("opening");
-            ActivateProfile(target, exe);
+            ActivateProfile(e, target, exe);
             e.Log("switched to " + e.Display(target) + (closeOthers ? "" : " (side by side)"));
             return r;
         }
@@ -929,6 +1019,22 @@ namespace ClaudeAccountSync
     static class Program
     {
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int kind);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+
+        internal static bool ConfirmCommandOpen(bool attachedConsole, bool closeOthers, string label, TextWriter output, Func<string> readLine)
+        {
+            if (!attachedConsole)
+            {
+                output.WriteLine("没有可确认的交互终端。请在工作台点击目标账号。");
+                return false;
+            }
+            string word = closeOthers ? "SWITCH" : "OPEN";
+            output.WriteLine("目标账号：" + label + (closeOthers ? "。其他账号窗口将被关闭，正在运行的任务可能中断。" : "。将打开或切换到这个账号。"));
+            output.WriteLine("请在此终端输入 " + word + " 确认，直接回车取消。");
+            output.Flush();
+            return string.Equals(readLine(), word, StringComparison.Ordinal);
+        }
 
         static string Arg(string[] a, string n) { int i = Array.IndexOf(a, n); return i >= 0 && i + 1 < a.Length ? a[i + 1] : null; }
 
@@ -960,7 +1066,7 @@ namespace ClaudeAccountSync
             string shot = Arg(args, "--shot");
 
             string add = Arg(args, "--add"), sw = Arg(args, "--switch"), open = Arg(args, "--open");
-            bool cli = args.Contains("--list") || args.Contains("--sync") || args.Contains("--knowledge") || args.Contains("--usage") || args.Contains("--token-stats") || add != null || sw != null || open != null;
+            bool cli = args.Contains("--list") || args.Contains("--sync") || args.Contains("--knowledge") || args.Contains("--usage") || args.Contains("--token-stats") || args.Contains("--network-guard-status") || add != null || sw != null || open != null;
             var engine = new Engine(defDir, defArg == null, claudeDir, stateDir);
 
             // Native Code hook: no UI, no account switch and no task submission. Only fresh,
@@ -994,8 +1100,8 @@ namespace ClaudeAccountSync
                     string scheme = Arg(args, "--scheme") ?? "claude";
                     Profile p = callbackProfile != null ? engine.Find(callbackProfile) :
                         CallbackRoute.DispatchTarget(engine, scheme);
-                    if (p == null || (callbackProfile != null && !CallbackRoute.CanDispatch(engine, p, scheme))) return 2;
-                    App.ForwardCallback(p, App.FindExe(App.Instances()), protocolCallback ?? Arg(args, "--callback"), scheme);
+                    if (!CallbackRoute.DeliverLogin(engine, p, protocolCallback ?? Arg(args, "--callback"), scheme,
+                            true, App.OpenLoginWindow, ConfirmLoginDelivery, App.ForwardCallback)) return 2;
                     engine.Log("callback forwarded to profile " + p.Id);
                     return 0;
                 }
@@ -1016,6 +1122,18 @@ namespace ClaudeAccountSync
                     {
                         TokenStatisticsSnapshot snapshot = new TokenStatisticsService(engine).Refresh();
                         o.WriteLine(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(snapshot));
+                    }
+                    if (args.Contains("--network-guard-status"))
+                    {
+                        var guard = new NetworkGuardService(engine.StateDir, engine.Log);
+                        NetworkGuardState st = guard.Tick(args.Contains("--probe"));
+                        NetworkGuardConfig safeCfg = guard.GetConfig();
+                        if (!string.IsNullOrEmpty(safeCfg.MihomoSecret)) safeCfg.MihomoSecret = "***";
+                        o.WriteLine(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new Dictionary<string, object>
+                        {
+                            { "config", safeCfg },
+                            { "state", st }
+                        }));
                     }
                     if (args.Contains("--usage"))
                     {
@@ -1068,6 +1186,10 @@ namespace ClaudeAccountSync
                             o.WriteLine("ERROR: account is not signed in; open the panel and use Open and sign in so callback routing stays active.");
                             return 2;
                         }
+                        uint inputMode, outputMode;
+                        bool console = GetConsoleMode(GetStdHandle(-10), out inputMode) && GetConsoleMode(GetStdHandle(-11), out outputMode);
+                        string label = new EmailPrivacy(engine.StateDir).Text(engine.Display(p));
+                        if (!ConfirmCommandOpen(console, sw != null, label, o, Console.ReadLine)) return 2;
                         App.Switch(engine, p, sw != null);
                         o.WriteLine("launched " + p.Name);
                     }
@@ -1094,6 +1216,15 @@ namespace ClaudeAccountSync
                 Application.Run(new Panel(engine, args.Contains("--background")));
             }
             return 0;
+        }
+
+        static bool ConfirmLoginDelivery(Profile target)
+        {
+            string label = target.Name;
+            if (string.IsNullOrWhiteSpace(label) || label.Contains("@")) label = "所选账号";
+            return MessageBox.Show("已收到登录授权。要将它交给当前已打开的“" + label + "”窗口吗？",
+                "确认 Claude 登录", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes;
         }
     }
 }

@@ -118,6 +118,20 @@ namespace ClaudeAccountSync
                         }
                     }
                 }
+                using (var work = Draw(PetState.Working, 18, null, false))
+                using (var alarmA = Draw(PetState.Alarm, 18, null, false))
+                using (var alarmB = Draw(PetState.Alarm, 22, null, false))
+                {
+                    Check(!Same(work, alarmA), "PetState.Alarm renders distinct panic pose and red exclamation");
+                    Check(!Same(alarmA, alarmB), "PetState.Alarm animates across frames (flailing arms, sweat, pulse)");
+                }
+                using (var normalDesk = new Bitmap(95, 55))
+                using (var alarmDesk = new Bitmap(95, 55))
+                {
+                    using (var gn = Graphics.FromImage(normalDesk)) { gn.Clear(Color.Transparent); PetScene.Desk(gn, 0, 6, true, 18, null, false); }
+                    using (var ga = Graphics.FromImage(alarmDesk)) { ga.Clear(Color.Transparent); PetScene.Desk(ga, 0, 6, true, 18, null, true); }
+                    Check(!Same(normalDesk, alarmDesk), "PetScene.Desk alarm mode renders distinct red beacon and alert screen");
+                }
             }
             finally { Theme.Dpi = dpi; }
             return passed;

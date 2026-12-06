@@ -211,7 +211,8 @@ namespace ClaudeAccountSync
             if (!many) Check(add.Bottom <= host.ClientSize.Height, name + " Add remains inside account viewport");
 
             var top = panel.Controls.Cast<Control>().Where(c => !ReferenceEquals(c, Field<Label>(panel, "eyebrow")) &&
-                !ReferenceEquals(c, Field<TokenStatisticsView>(panel, "tokenView"))).ToList();
+                !ReferenceEquals(c, Field<TokenStatisticsView>(panel, "tokenView")) &&
+                !ReferenceEquals(c, Field<Control>(panel, "guardView"))).ToList();
             foreach (Control c in top)
                 Check(panel.ClientRectangle.Contains(c.Bounds), name + " inside client: " + c.GetType().Name + " " + c.Text);
             for (int i = 0; i < top.Count; i++)
@@ -279,7 +280,7 @@ namespace ClaudeAccountSync
                 Invoke(panel, "SetStatus", "隔离界面检查 · 示例账号与额度 · 未操作真实任务");
                 ScaleReviewFonts(panel, dpi / nativeDpi);
                 Invoke(panel, "Relayout"); LayoutRecursively(panel); Invoke(panel, "FitCards"); LayoutRecursively(panel); Invoke(panel, "RepaintPet");
-                using (var bitmap = RenderHiddenTree(panel, new HashSet<Control> { Field<Label>(panel, "eyebrow"), Field<TokenStatisticsView>(panel, "tokenView") }))
+                using (var bitmap = RenderHiddenTree(panel, new HashSet<Control> { Field<Label>(panel, "eyebrow"), Field<TokenStatisticsView>(panel, "tokenView"), Field<Control>(panel, "guardView") }))
                 {
                     bitmap.Save(Path.Combine(output, name + ".png"), ImageFormat.Png);
                 }
@@ -305,12 +306,12 @@ namespace ClaudeAccountSync
                 Invoke(panel, "Apply", Rows(engine));
                 var view = Field<TokenStatisticsView>(panel, "tokenView");
                 view.SetSnapshot(TokenFixture(empty));
-                Invoke(panel, "ShowTokenStatistics", true);
+                Invoke(panel, "ShowView", 1);
                 Invoke(panel, "SetStatus", "隔离界面检查 · 三个虚构账号合并 · 未读取真实会话");
                 ScaleReviewFonts(panel, dpi / nativeDpi);
                 Invoke(panel, "Relayout"); LayoutRecursively(panel);
                 var hidden = new HashSet<Control> { Field<Label>(panel, "eyebrow"), Field<OfficeHost>(panel, "host"),
-                    Field<CompactJourney>(panel, "journey"), Field<Label>(panel, "sectionHead"), Field<Label>(panel, "sectionHint") };
+                    Field<CompactJourney>(panel, "journey"), Field<Label>(panel, "sectionHead"), Field<Label>(panel, "sectionHint"), Field<Control>(panel, "guardView") };
                 using (var bitmap = RenderHiddenTree(panel, hidden)) bitmap.Save(Path.Combine(output, name + ".png"), ImageFormat.Png);
                 if (!empty && width == 1000)
                     RenderTokenHover(panel, view, hidden, Path.Combine(output, name + "-hover.png"));
@@ -337,7 +338,7 @@ namespace ClaudeAccountSync
                     Check(body.AutoScrollMinSize.Height >= canvas.Height && body.AutoScrollMinSize.Height > body.ClientSize.Height,
                         name + " vertical scroll extent includes source notes below the viewport");
                 }
-                Invoke(panel, "ShowTokenStatistics", false);
+                Invoke(panel, "ShowView", 0);
                 Check(!Field<NavButton>(panel, "tokenNav").Selected && Field<NavButton>(panel, "accountsNav").Selected, name + " returns to accounts");
                 StopTimersAndTray(panel);
             }
@@ -348,7 +349,7 @@ namespace ClaudeAccountSync
         {
             var range = Member<ComboBox>(view, "range");
             var body = Member<System.Windows.Forms.Panel>(view, "body");
-            var canvas = Member<Control>(view, "canvas");
+            var canvas = Member<TokenStatisticsCanvas>(view, "canvas");
             Check(body.AutoScroll, name + " statistics body scrolls vertically");
             Check(!body.HorizontalScroll.Visible, name + " statistics body has no horizontal overflow");
             Check(canvas.Width <= body.ClientSize.Width, name + " canvas fits body width");
@@ -376,10 +377,17 @@ namespace ClaudeAccountSync
                 Check(shown != null && shown.Totals.Total == expected.Totals.Total && shown.ActiveDays == expected.ActiveDays,
                     label + " displayed totals and active days match selected period");
                 Check(shown != null && shown.Days.All(d => d.Date >= first && d.Date <= last), label + " daily values stay within selected dates");
-                string comparison = TokenStatisticsCanvas.ReadingComparison(shown);
+                string comparison = canvas.ComparisonText;
+                var comparisonBounds = Member<Rectangle>(canvas, "ComparisonBounds");
+                int summaryTop = Member<int>(canvas, "summaryTop"), tableTop = Member<int>(canvas, "tableTop");
+                Check(canvas.ClientRectangle.Contains(comparisonBounds) && comparisonBounds.Top >= summaryTop + Theme.S(50) &&
+                    comparisonBounds.Bottom <= tableTop, label + " comparison has its own line below the summary figures");
+                var small = Member<Font>(canvas, "small");
+                Size textSize = TextRenderer.MeasureText(comparison, small, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+                Check(textSize.Width <= comparisonBounds.Width && textSize.Height <= comparisonBounds.Height, label + " entire comparison fits at this DPI");
                 if (index == 0) shortComparison = comparison;
                 if (index == range.Items.Count - 1 && !empty)
-                    Check(comparison != shortComparison, label + " book comparison changes with the selected period");
+                    Check(comparison != shortComparison, label + " comparison tracks the total for the selected period");
                 var cellBounds = heatmap.GetType().GetMethod("GetCellBounds", Private | BindingFlags.Public);
                 Check(cellBounds != null, label + " cells expose deterministic geometry");
                 if (cellBounds != null)
@@ -404,6 +412,7 @@ namespace ClaudeAccountSync
             range.SelectedIndex = initial; LayoutRecursively(view);
             var previous = Member<TokenStatisticsSnapshot>(canvas, "snapshot");
             long previousTotal = previous.Totals.Total;
+            string previousComparison = canvas.ComparisonText;
             view.SetLoading();
             Check(!Member<Pill>(view, "refresh").Enabled, name + " loading disables duplicate refresh button");
             Check(Member<TokenStatisticsSnapshot>(canvas, "snapshot").Totals.Total == previousTotal, name + " loading retains previous totals");
@@ -412,22 +421,58 @@ namespace ClaudeAccountSync
             Check(Member<Pill>(view, "refresh").Enabled, name + " refresh can be retried after an error");
             Check(Member<TokenStatisticsSnapshot>(canvas, "snapshot").Totals.Total == previousTotal, name + " error retains previous totals");
             Check(Member<string>(canvas, "message").Contains("刷新失败"), name + " retained data is identified after an error");
+            Check(canvas.ComparisonText == previousComparison, name + " refresh error retains the comparison for the displayed total");
             view.SetSnapshot(TokenFixture(empty)); LayoutRecursively(view);
         }
 
         static void CheckReadingComparison()
         {
-            Check(TokenStatisticsCanvas.ReadingComparison(null) == null, "book comparison does not invent zero before loading");
-            var value = new TokenStatisticsSnapshot();
-            Check(TokenStatisticsCanvas.ReadingComparison(value).Contains("0 倍"), "book comparison reports zero for a loaded empty period");
-            value.Totals.Input = 44000; value.Totals.Output = 22000;
-            string plain = TokenStatisticsCanvas.ReadingComparison(value);
-            Check(plain.Contains("3 倍"), "book comparison uses 22000 tokens as one Little Prince reference");
-            value.Totals.CacheRead = 999999999; value.Totals.CacheWrite = 999999999;
-            Check(TokenStatisticsCanvas.ReadingComparison(value) == plain, "book comparison excludes both cache counters");
-            value.Totals.Input = 1; value.Totals.Output = 0;
-            string tiny = TokenStatisticsCanvas.ReadingComparison(value);
-            Check(tiny.Contains("不到") && tiny.Contains("0.01 倍"), "book comparison does not round positive tiny use to zero");
+            Theme.Init("light");
+            var deck = new TokenComparisonDeck();
+            Check(TokenComparisonDeck.Count > 1, "multiple token comparisons are available");
+            TokenComparison last = null;
+            for (int round = 0; round < 2; round++)
+            {
+                var seen = new HashSet<TokenComparison>();
+                for (int i = 0; i < TokenComparisonDeck.Count; i++)
+                {
+                    var item = deck.Next();
+                    Check(seen.Add(item) && item != last, "token comparison is new in this round and differs from its predecessor");
+                    Check(item.TokensPerUnit > 0 && !string.IsNullOrWhiteSpace(item.Basis), "each comparison explains its positive reference size");
+                    Check(item.Format(item.TokensPerUnit) != item.Format(2 * item.TokensPerUnit), "comparison scales with multiples of its own reference");
+                    last = item;
+                }
+            }
+
+            using (var canvas = new TokenStatisticsCanvas { Width = Theme.S(640) })
+            {
+                DateTime day = DateTime.Today;
+                canvas.SetData(null, day, day, null);
+                Check(string.IsNullOrEmpty(canvas.ComparisonText) && string.IsNullOrEmpty(canvas.ComparisonExplanation), "unloaded usage has no comparison");
+                var value = new TokenStatisticsSnapshot();
+                canvas.SetData(value, day, day, null);
+                string empty = canvas.ComparisonText;
+                Check(empty.Contains("还没有"), "a loaded empty period gets an explicit empty state");
+                value.Totals.Input = 1000000;
+                canvas.SetData(value, day, day, null);
+                string comparison = canvas.ComparisonText, explanation = canvas.ComparisonExplanation;
+                Check(comparison != empty && !string.IsNullOrEmpty(explanation), "a nonempty period has a comparison and an explanation");
+                value.Totals.Input = 100000; value.Totals.Output = 200000;
+                value.Totals.CacheRead = 300000; value.Totals.CacheWrite = 400000;
+                canvas.SetData(value, day, day, null);
+                Check(canvas.ComparisonText == comparison && canvas.ComparisonExplanation == explanation, "identical totals across all four categories keep the same comparison on refresh");
+                value.Warning = "测试记录不完整";
+                canvas.SetData(value, day, day, null);
+                var bounds = Member<Rectangle>(canvas, "ComparisonBounds");
+                typeof(Control).GetMethod("OnMouseMove", Private).Invoke(canvas, new object[] { new MouseEventArgs(MouseButtons.None, 0, bounds.Left + 1, bounds.Top + 1, 0) });
+                Check(Member<ToolTip>(canvas, "tip").GetToolTip(canvas) == explanation && canvas.AccessibleDescription.Contains(comparison),
+                    "the comparison keeps its tooltip and accessible text when a source warning is present");
+                canvas.NextComparison();
+                Check(canvas.ComparisonText != comparison && canvas.ComparisonExplanation != explanation, "a fresh comparison updates both the display and its explanation");
+                value.Totals.Input = 1; value.Totals.Output = value.Totals.CacheRead = value.Totals.CacheWrite = 0;
+                canvas.SetData(value, day, day, null);
+                Check(!string.IsNullOrWhiteSpace(canvas.ComparisonText) && canvas.ComparisonText != empty, "one token is distinct from an empty period");
+            }
         }
 
         static void HeatmapEvent(TokenHeatmap map, string name, object args)

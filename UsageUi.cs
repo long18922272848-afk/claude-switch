@@ -104,7 +104,7 @@ namespace ClaudeAccountSync
                 using (var b = new SolidBrush(ink)) g.FillPath(b, fill);
             }
             bool reached = used.HasValue && used.Value >= 100;
-            string reset = UsageDisplay.ResetDescription(window, now);
+            string reset = UsageDisplay.ResetDescription(window, now, snapshot);
             if (reached) reset = "已用尽 · " + reset;
             TextRenderer.DrawText(g, reset, labelFont, new Rectangle(x, Theme.S(36), width, Theme.S(18)), reached ? Theme.Accent : Theme.Muted, line | TextFormatFlags.EndEllipsis);
         }

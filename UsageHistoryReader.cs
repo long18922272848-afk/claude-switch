@@ -119,7 +119,7 @@ namespace ClaudeAccountSync
             return !double.IsNaN(number) && !double.IsInfinity(number);
         }
 
-        static string UniqueOrganization(string profileDirectory, string account)
+        internal static string UniqueOrganization(string profileDirectory, string account)
         {
             string root = Path.Combine(profileDirectory, @"local-agent-mode-sessions\skills-plugin");
             if (!Directory.Exists(root)) return null;
@@ -148,7 +148,7 @@ namespace ClaudeAccountSync
             return found;
         }
 
-        static void EnsureNoLinks(string profileDirectory, string path)
+        internal static void EnsureNoLinks(string profileDirectory, string path)
         {
             string root = Path.GetFullPath(profileDirectory).TrimEnd(Path.DirectorySeparatorChar);
             string item = Path.GetFullPath(path);

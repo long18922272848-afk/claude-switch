@@ -46,12 +46,18 @@ namespace ClaudeAccountSync
             range.AccessibleName = "统计时间范围";
             range.Items.AddRange(new object[] { "近 30 天", "近 6 个月", "全部时间" });
             range.SelectedIndex = 1;
-            range.SelectedIndexChanged += (s, e) => ApplySnapshot();
+            range.SelectedIndexChanged += (s, e) => { NextComparison(); ApplySnapshot(); };
             refresh.AccessibleName = "重新读取本地 Token 记录";
-            refresh.Click += (s, e) => { var handler = RefreshRequested; if (handler != null) handler(this, EventArgs.Empty); };
+            refresh.Click += (s, e) =>
+            {
+                NextComparison();
+                var handler = RefreshRequested;
+                if (handler != null) handler(this, EventArgs.Empty);
+            };
             body.AutoScroll = true; body.BackColor = Theme.Bg;
             body.Controls.Add(canvas);
             Controls.AddRange(new Control[] { heading, range, refresh, body });
+            VisibleChanged += (s, e) => { if (Visible) NextComparison(); };
             Resize += (s, e) => Arrange();
             body.ClientSizeChanged += (s, e) => ArrangeCanvas();
             Arrange(); ApplySnapshot();
@@ -65,6 +71,12 @@ namespace ClaudeAccountSync
 
         public void SetSnapshot(TokenStatisticsSnapshot value)
         { snapshot = value; loading = false; error = null; refresh.Enabled = true; refresh.Text = "刷新"; ApplySnapshot(); }
+
+        internal void NextComparison()
+        {
+            canvas.NextComparison();
+            AccessibleDescription = canvas.AccessibleDescription;
+        }
 
         void Arrange()
         {
@@ -142,6 +154,10 @@ namespace ClaudeAccountSync
         readonly Font amount = new Font(Theme.SansFamily, 18f);
         readonly Font medium = new Font(Theme.SansFamily, 11f);
         readonly ToolTip tip = new ToolTip { InitialDelay = 350, AutoPopDelay = 15000 };
+        readonly TokenComparisonDeck comparisons = new TokenComparisonDeck();
+        TokenComparison comparison;
+        internal string ComparisonText { get; private set; }
+        internal string ComparisonExplanation { get; private set; }
         TokenStatisticsSnapshot snapshot;
         DateTime start, end;
         string message;
@@ -166,10 +182,38 @@ namespace ClaudeAccountSync
             snapshot = value; start = from; end = through; message = state;
             hoverRow = -1;
             heatmap.SetData(value == null ? null : value.Days, start, end);
-            AccessibleDescription = value == null ? (state ?? "尚未读取 Token 记录") :
-                "总计 " + Exact(value.Totals.Total) + " Token，输入 " + Exact(value.Totals.Input) + "，输出 " + Exact(value.Totals.Output) +
-                "，缓存读取 " + Exact(value.Totals.CacheRead) + "，缓存写入 " + Exact(value.Totals.CacheWrite) + "；" + value.SessionCount + " 个会话，" + value.ActiveDays + " 个活跃日。";
+            UpdateDescription();
             Arrange(); Invalidate();
+        }
+
+        internal void NextComparison()
+        {
+            comparison = null;
+            UpdateDescription();
+            Invalidate(ComparisonBounds);
+        }
+
+        void UpdateDescription()
+        {
+            tip.SetToolTip(this, null);
+            if (snapshot == null)
+            {
+                ComparisonText = ComparisonExplanation = null;
+                AccessibleDescription = message ?? "尚未读取 Token 记录";
+                return;
+            }
+            if (comparison == null) comparison = comparisons.Next();
+            TokenTotals totals = snapshot.Totals;
+            ComparisonText = comparison.Format(totals.Total);
+            ComparisonExplanation = totals.Total == 0 ? ComparisonText : ComparisonText + "\r\n" + comparison.Basis +
+                "\r\n按所选时段的 Token 总数（含缓存）换算，" + Exact(totals.Total) + " ÷ " + Exact(comparison.TokensPerUnit) + "。";
+            AccessibleDescription = "总计 " + Exact(totals.Total) + " Token，输入 " + Exact(totals.Input) + "，输出 " + Exact(totals.Output) +
+                "，缓存读取 " + Exact(totals.CacheRead) + "，缓存写入 " + Exact(totals.CacheWrite) + "；" + snapshot.SessionCount + " 个会话，" + snapshot.ActiveDays + " 个活跃日。" + ComparisonText;
+        }
+
+        Rectangle ComparisonBounds
+        {
+            get { return new Rectangle(Theme.S(18), summaryTop + Theme.S(51), Math.Max(0, Width - 2 * Theme.S(18)), Theme.S(22)); }
         }
 
         void Arrange()
@@ -180,7 +224,7 @@ namespace ClaudeAccountSync
             heatmapHost.SetBounds(inset, Theme.S(30), inner, chartHeight);
             heatmapHost.AutoScrollMinSize = heatmap.Size;
             summaryTop = heatmapHost.Bottom + Theme.S(28);
-            tableTop = summaryTop + Theme.S(84);
+            tableTop = summaryTop + Theme.S(106);
             noteTop = tableTop + Theme.S(152);
             Height = noteTop + Theme.S(94);
         }
@@ -194,23 +238,6 @@ namespace ClaudeAccountSync
         }
 
         internal static string Exact(long value) { return value.ToString("N0", CultureInfo.InvariantCulture); }
-        internal static string ReadingComparison(TokenStatisticsSnapshot value)
-        {
-            if (value == null) return null;
-            // Display estimate only: the chosen English edition is approximately 22,000 tokens.
-            // Cache traffic is deliberately excluded from the amount of text being compared.
-            double books = value.Totals.Input / 22000d + value.Totals.Output / 22000d;
-            if (books > 0 && books < .01) return "输入与输出不到《小王子》的 0.01 倍（不含缓存）";
-            string figure = books == 0 ? "0" : books < 1 ? books.ToString("0.00", CultureInfo.InvariantCulture) : books.ToString("0.#", CultureInfo.InvariantCulture);
-            return "输入与输出 ≈《小王子》的 " + figure + " 倍（不含缓存）";
-        }
-        internal static string ReadingComparisonExplanation(TokenStatisticsSnapshot value)
-        {
-            if (value == null) return "尚未读取 Token 用量，暂不计算作品对照。";
-            return ReadingComparison(value) + "\r\n以英文版《小王子》每本约 22,000 Token 作为展示估算标尺。\r\n" +
-                "仅用所选范围的输入与输出；不计缓存读取或缓存写入。\r\n版本、语言与分词方式都会影响结果，不是精确值或官方换算。\r\n" +
-                "英文版词数参考（16,534 词）：https://www.arbookfind.com/bookdetailprint.aspx?l=EN&q=123";
-        }
         string Value(long value) { return snapshot == null ? "—" : Compact(value); }
         void TextLine(Graphics g, string text, Font font, Rectangle bounds, Color color, bool right)
         { TextRenderer.DrawText(g, text ?? string.Empty, font, bounds, color, Line | (right ? TextFormatFlags.Right : 0)); }
@@ -225,7 +252,7 @@ namespace ClaudeAccountSync
                 new Rectangle(x + w / 2, Theme.S(5), w / 2, h), Theme.Muted, true);
             int legendY = heatmapHost.Bottom + Theme.S(7);
             string warning = snapshot == null || string.IsNullOrWhiteSpace(snapshot.Warning) ? null : snapshot.Warning;
-            string note = message ?? warning ?? ReadingComparison(snapshot) ?? "尚未读取本地记录";
+            string note = message ?? warning ?? (snapshot == null ? "尚未读取本地记录" : null);
             bool issue = message != null ? !message.StartsWith("正在", StringComparison.Ordinal) : warning != null;
             TextLine(g, note, small, new Rectangle(x, legendY, Math.Max(0, w - Theme.S(154)), h), issue ? Theme.Accent : Theme.Muted, false);
             int lx = Width - x - Theme.S(140);
@@ -249,12 +276,13 @@ namespace ClaudeAccountSync
                 TextLine(g, captions[i], small, new Rectangle(x + third * i, summaryTop, third - Theme.S(12), Theme.S(18)), Theme.Muted, false);
                 TextLine(g, figures[i], amount, new Rectangle(x + third * i, summaryTop + Theme.S(18), third - Theme.S(12), Theme.S(32)), Theme.Ink, false);
             }
+            TextLine(g, ComparisonText, normal, ComparisonBounds, Theme.Ink, false);
             int half = w / 2;
             string model = snapshot == null || string.IsNullOrWhiteSpace(snapshot.MostUsedModel) ? "—" : snapshot.MostUsedModel;
             model = ModelLabel(model);
-            DrawPair(g, "最常用模型", model, x, summaryTop + Theme.S(56), half - Theme.S(15));
+            DrawPair(g, "最常用模型", model, x, summaryTop + Theme.S(78), half - Theme.S(15));
             DrawPair(g, "最活跃的一天", snapshot == null || !snapshot.BusiestDay.HasValue ? "—" : snapshot.BusiestDay.Value.ToString("M 月 d 日"),
-                x + half + Theme.S(10), summaryTop + Theme.S(56), half - Theme.S(10));
+                x + half + Theme.S(10), summaryTop + Theme.S(78), half - Theme.S(10));
 
             TextLine(g, "Token 明细", medium, new Rectangle(x, tableTop, w / 2, Theme.S(24)), Theme.Ink, false);
             TextLine(g, "跨账号副本已去重", small, new Rectangle(x + w / 2, tableTop, w / 2, Theme.S(24)), Theme.Muted, true);
@@ -311,7 +339,8 @@ namespace ClaudeAccountSync
             SetHoverRow(e.Y >= tableTop + Theme.S(27) && e.Y < tableTop + Theme.S(147) && e.X >= Theme.S(12) && e.X < Width - Theme.S(12) ? row : -1);
             string text = null;
             if (e.Y >= heatmapHost.Bottom && e.Y < summaryTop)
-                text = message ?? (string.IsNullOrWhiteSpace(snapshot.Warning) ? ReadingComparisonExplanation(snapshot) : snapshot.Warning);
+                text = message ?? snapshot.Warning;
+            else if (ComparisonBounds.Contains(e.Location)) text = ComparisonExplanation;
             else if (e.Y >= tableTop + Theme.S(27) && row >= 0 && row < 5)
             {
                 long[] values = { snapshot.Totals.Input, snapshot.Totals.Output, snapshot.Totals.CacheRead, snapshot.Totals.CacheWrite, snapshot.Totals.Total };
@@ -319,7 +348,7 @@ namespace ClaudeAccountSync
             }
             else if (e.Y >= summaryTop && e.Y < summaryTop + Theme.S(52)) text = AccessibleDescription + "\r\n会话仅计算有有效 Token 用量记录的会话。";
             else if (e.Y >= noteTop) text = message ?? snapshot.Warning;
-            else if (e.Y >= summaryTop + Theme.S(52) && e.Y < tableTop) text = snapshot.MostUsedModel + "\r\n按所选范围 Token 总量（含缓存）排序。";
+            else if (e.Y >= summaryTop + Theme.S(78) && e.Y < tableTop) text = snapshot.MostUsedModel + "\r\n按所选范围 Token 总量（含缓存）排序。";
             if (tip.GetToolTip(this) != text) tip.SetToolTip(this, text);
         }
 

@@ -98,6 +98,7 @@ namespace ClaudeAccountSync
         public PillKind Kind;
         // A disabled pill that reports a state ("使用中") reads as a status chip, not a dead button.
         public bool Chip;
+        public Color SurfaceColor;
         public const string Dots = "···";
         bool hover, pressed;
         float glow;
@@ -132,16 +133,17 @@ namespace ClaudeAccountSync
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.Clear(Parent != null ? Parent.BackColor : Theme.Bg);
+            Color canvasBg = SurfaceColor != Color.Empty ? SurfaceColor : (Parent != null ? Parent.BackColor : Theme.Bg);
+            g.Clear(canvasBg);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float inset = pressed ? Theme.S(1) : 0;
             var r = new RectangleF(.5f + inset, .5f + inset, Width - 1.5f - inset * 2, Height - 1.5f - inset * 2);
             Color fill = Color.Empty, border = Color.Empty, fg = Theme.Ink;
-            if (!Enabled && Chip) { fg = Theme.Green; fill = Theme.Mix(Parent != null ? Parent.BackColor : Theme.Bg, Theme.Green, Theme.Dark ? .18f : .11f); }
+            if (!Enabled && Chip) { fg = Theme.Green; fill = Theme.Mix(canvasBg, Theme.Green, Theme.Dark ? .18f : .11f); }
             else if (!Enabled) { fg = Theme.Muted; if (Kind != PillKind.Quiet) border = Theme.Line; }
             else if (Kind == PillKind.Primary) { fill = Theme.Mix(Theme.Accent, Theme.AccentHover, pressed ? 1 : glow); fg = Theme.OnAccent; }
             else if (Kind == PillKind.Ghost) { border = Theme.Mix(Theme.Line, Theme.Accent, glow * .5f); fill = Theme.Mix(Theme.Surface, Theme.Hover, glow); }
-            else { fg = Theme.Mix(Theme.Muted, Theme.Ink, glow); fill = Theme.Mix(Parent != null ? Parent.BackColor : Theme.Bg, Theme.Hover, glow); }
+            else { fg = Theme.Mix(Theme.Muted, Theme.Ink, glow); fill = Theme.Mix(canvasBg, Theme.Hover, glow); }
             using (GraphicsPath p = Theme.Round(r, Theme.S(8)))
             {
                 if (fill != Color.Empty) using (var b = new SolidBrush(fill)) g.FillPath(b, p);
@@ -230,6 +232,7 @@ namespace ClaudeAccountSync
 
     class Toggle : CheckBox
     {
+        public Color SurfaceColor;
         float position = -1;
         readonly System.Windows.Forms.Timer tween = new System.Windows.Forms.Timer();
         public Toggle(string text)
@@ -260,7 +263,7 @@ namespace ClaudeAccountSync
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
-            g.Clear(Parent == null ? Theme.Bg : Parent.BackColor);
+            g.Clear(SurfaceColor != Color.Empty ? SurfaceColor : (Parent == null ? Theme.Bg : Parent.BackColor));
             g.SmoothingMode = SmoothingMode.AntiAlias;
             if (position < 0) position = Checked ? 1 : 0;
             int w = Theme.S(32), h = Theme.S(18), y = (Height - h) / 2;
@@ -335,6 +338,7 @@ namespace ClaudeAccountSync
         public PetInteraction Interaction;
         public bool CupHover;
         public bool Resident;
+        public bool Alarm;
         public int AnimationFrame;
         public readonly Pill Go, More;
         readonly UsagePanel usage = new UsagePanel();
@@ -413,25 +417,39 @@ namespace ClaudeAccountSync
                 if (Resident)
                 {
                     GraphicsState save = g.Save(); g.SetClip(p);
+                    Color glowLeft = Alarm ? GuardVisuals.DangerSoft : Theme.Mix(Theme.Surface, Theme.AccentSoft, .48f);
                     // The brush is a pixel wider than the fill and mirrored, so no seam shows where it ends.
                     using (var glow = new LinearGradientBrush(new Rectangle(-1, 0, Math.Max(2, Width / 2 + 2), Height),
-                        Theme.Mix(Theme.Surface, Theme.AccentSoft, .48f), Theme.Surface, LinearGradientMode.Horizontal))
+                        glowLeft, Theme.Surface, LinearGradientMode.Horizontal))
                     {
                         glow.WrapMode = WrapMode.TileFlipX;
                         g.FillRectangle(glow, 0, 0, Width / 2, Height);
                     }
                     g.Restore(save);
                 }
-                float pulse = Resident ? .32f + .10f * (float)Math.Sin(AnimationFrame / 18f) : hoverBlend * .3f;
-                using (var pen = new Pen(Theme.Mix(Theme.Line, Theme.Accent, pulse), Resident ? 1.25f : 1f)) g.DrawPath(pen, p);
+                if (Resident && Alarm)
+                {
+                    float alarmPulse = .40f + .35f * (float)(0.5 + 0.5 * Math.Sin(AnimationFrame * 0.25));
+                    using (var pen = new Pen(Theme.Mix(Theme.Line, GuardVisuals.DangerInk, alarmPulse), 1.35f)) g.DrawPath(pen, p);
+                }
+                else
+                {
+                    float pulse = Resident ? .32f + .10f * (float)Math.Sin(AnimationFrame / 18f) : hoverBlend * .3f;
+                    using (var pen = new Pen(Theme.Mix(Theme.Line, Theme.Accent, pulse), Resident ? 1.25f : 1f)) g.DrawPath(pen, p);
+                }
             }
             using (var tile = Theme.Round(new RectangleF(Theme.S(11), Theme.S(7), Theme.S(83), Theme.S(54)), Theme.S(8)))
-            using (var b = new SolidBrush(Resident ? Theme.Mix(Theme.Surface, Theme.AccentSoft, .72f) : Theme.Mix(Theme.Surface, Theme.Hover, .8f))) g.FillPath(b, tile);
+            {
+                Color tileBg = Resident && Alarm
+                    ? Theme.Mix(Theme.Surface, GuardVisuals.DangerInk, Theme.Dark ? .20f : .11f)
+                    : (Resident ? Theme.Mix(Theme.Surface, Theme.AccentSoft, .72f) : Theme.Mix(Theme.Surface, Theme.Hover, .8f));
+                using (var b = new SolidBrush(tileBg)) g.FillPath(b, tile);
+            }
             // The resident sprite is supplied by PaintOffice at the matching (19, 12) anchor.
             // Keep the original desk and pet drawing; only move their shared workstation.
-            if (CupHover && Resident && (Interaction == null || !Interaction.IsTea))
+            if (CupHover && Resident && !Alarm && (Interaction == null || !Interaction.IsTea))
                 using (var glow = new SolidBrush(Theme.AccentSoft)) g.FillEllipse(glow, Theme.S(73), Theme.S(31), Theme.S(21), Theme.S(24));
-            PetScene.Desk(g, Theme.S(10), Theme.S(14), Resident, AnimationFrame, Resident ? Interaction : null);
+            PetScene.Desk(g, Theme.S(10), Theme.S(14), Resident, AnimationFrame, Resident ? Interaction : null, Resident && Alarm);
             int x = Theme.S(111), right = Go.Left - Theme.S(14), w = Math.Max(0, right - x);
             int nameH = nameFont.Height;
             int ny = Theme.S(10);
@@ -666,7 +684,7 @@ namespace ClaudeAccountSync
     }
 
     // A short-lived unpackaged callback broker avoids Store activation losing profile arguments.
-    // Only the route (profile ID, scheme and deadline) is persisted; never the authorization URL.
+    // The permit belongs to this panel process and this sign-in attempt. It never contains a URL.
     class CallbackRoute
     {
         readonly Engine engine;
@@ -709,28 +727,56 @@ namespace ClaudeAccountSync
 
         void SaveTicket(Profile target, DateTime deadline)
         {
-            var data = new Dictionary<string, object> { { "profile", target.Id }, { "scheme", scheme }, { "expires", deadline.ToUniversalTime().Ticks.ToString() } };
+            Dictionary<string, object> data;
+            using (Process owner = Process.GetCurrentProcess())
+                data = new Dictionary<string, object> { { "profile", target.Id }, { "scheme", scheme },
+                    { "expires", deadline.ToUniversalTime().Ticks.ToString() }, { "owner", owner.Id },
+                    { "ownerStart", owner.StartTime.ToUniversalTime().Ticks.ToString() }, { "attempt", Guid.NewGuid().ToString("N") } };
             string tmp = TicketFile + ".tmp";
             File.WriteAllText(tmp, new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(data));
             if (File.Exists(TicketFile)) File.Replace(tmp, TicketFile, null); else File.Move(tmp, TicketFile);
         }
 
-        public static bool CanDispatch(Engine e, Profile p, string scheme)
+        static string ActivePermit(Engine e, Profile p, string scheme)
         {
             try
             {
                 var data = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
                     File.ReadAllText(IOPath.Combine(e.StateDir, "callback-target.json")));
-                long deadline;
-                return Equals(data["profile"], p.Id) && Equals(data["scheme"], scheme) &&
-                    long.TryParse(data["expires"] as string, out deadline) && deadline > DateTime.UtcNow.Ticks;
+                long deadline, started;
+                Guid attempt;
+                if (!Equals(data["profile"], p.Id) || !Equals(data["scheme"], scheme) ||
+                    !long.TryParse(data["expires"] as string, out deadline) || deadline <= DateTime.UtcNow.Ticks ||
+                    !long.TryParse(data["ownerStart"] as string, out started) || !Guid.TryParseExact(data["attempt"] as string, "N", out attempt)) return null;
+                using (Process owner = Process.GetProcessById((int)data["owner"]))
+                    return !owner.HasExited && owner.StartTime.ToUniversalTime().Ticks == started ? attempt.ToString("N") : null;
             }
-            catch { return false; }
+            catch { return null; }
         }
+
+        public static bool CanDispatch(Engine e, Profile p, string scheme) { return ActivePermit(e, p, scheme) != null; }
 
         public static Profile DispatchTarget(Engine e, string scheme)
         {
-            return e.Profiles.FirstOrDefault(p => CanDispatch(e, p, scheme)) ?? e.Profiles.FirstOrDefault(p => p.IsRealDefault);
+            return e.Profiles.FirstOrDefault(p => CanDispatch(e, p, scheme));
+        }
+
+        internal static bool DeliverLogin(Engine engine, Profile target, string value, string scheme,
+            bool external, Func<Profile, Instance> findWindow, Func<Profile, bool> confirm, Action<Profile, string, string, string> forward)
+        {
+            if (target == null || !App.IsLoginCallback(value, scheme)) return false;
+            string permit = external ? ActivePermit(engine, target, scheme) : null;
+            if (external && permit == null) return false;
+            Instance before = findWindow(target);
+            if (before == null || !confirm(target)) return false;
+            Instance after = findWindow(target);
+            if (after == null || after.Pid != before.Pid || after.LoginWindow != before.LoginWindow ||
+                !string.Equals(after.Exe, before.Exe, StringComparison.OrdinalIgnoreCase) ||
+                (external && ActivePermit(engine, target, scheme) != permit)) return false;
+            // Electron delivers the URL by running its executable a second time. Only a fresh user
+            // click authorizes that call; a passive protocol event can never launch a closed account.
+            forward(target, after.Exe, value, scheme);
+            return true;
         }
 
         // Creates whatever is missing: the app or Windows may have cleared this registration.
@@ -779,7 +825,9 @@ namespace ClaudeAccountSync
             if (original == null)
             {
                 using (RegistryKey r = Registry.CurrentUser.OpenSubKey(rootPath)) createdRoot = r == null;
-                Remember(cur == null ? "" : (IsRoute(cur) ? "\"" + exe + "\" \"%1\"" : cur));
+                // With a stale temporary route and no recoverable original, keep the guarded
+                // broker instead of installing a permanent direct launch of the default account.
+                Remember(cur == null ? "" : (IsRoute(cur) ? ProtocolRegistration.Command(engine, scheme) : cur));
             }
             Target = target; untilSignedIn = waitForSignIn; until = DateTime.Now.AddMinutes(minutes);
             stableAccount = null; stableTicks = 0;
@@ -837,6 +885,11 @@ namespace ClaudeAccountSync
         readonly UsageMonitor usageMonitor;
         readonly TokenStatisticsService tokenStatistics;
         readonly TokenStatisticsView tokenView = new TokenStatisticsView();
+        readonly NetworkGuardService networkGuard;
+        readonly NetworkGuardView guardView = new NetworkGuardView();
+        readonly System.Windows.Forms.Timer guardTimer = new System.Windows.Forms.Timer();
+        int guardTickBusy;
+        NetworkGuardAlertDialog guardAlertDialog;
         readonly System.Windows.Forms.Timer tokenTimer = new System.Windows.Forms.Timer();
         int tokenRefreshBusy;
         readonly EmailPrivacy emailPrivacy;
@@ -853,17 +906,22 @@ namespace ClaudeAccountSync
         readonly SideLounge lounge = new SideLounge();
         readonly System.Windows.Forms.Panel sidebar = new System.Windows.Forms.Panel();
         readonly Label brand, workspaceLabel;
-        readonly NavButton accountsNav, tokenNav, relayNav, petNav;
+        readonly NavButton accountsNav, tokenNav, guardNav, relayNav, petNav;
         bool inLounge;
         string loungeDetail = "暂时离开 Claude，小克在这里等你。";
         PetState beforeRestState;
         string beforeRestHeading, beforeRestDetail;
+        bool guardLocked;
+        bool alarmActive;
+        string guardLockReason;
         readonly IdleActivity activity = new IdleActivity(DateTime.UtcNow);
         volatile bool backgroundBusy = true;
         readonly System.Windows.Forms.Timer petTimer = new System.Windows.Forms.Timer();
         readonly System.Windows.Forms.Timer knowledgeTimer = new System.Windows.Forms.Timer();
         string lastKnowledgeMessage;
         volatile Dictionary<int, string> processProfiles = new Dictionary<int, string>();
+        readonly DateTime panelStartedUtc = DateTime.UtcNow;
+        readonly Dictionary<string, DateTime> lastDesktopStart = new Dictionary<string, DateTime>();
         readonly Dictionary<string, string> refreshProcesses = new Dictionary<string, string>();
         bool switching;
         string petHomeFile;
@@ -883,7 +941,6 @@ namespace ClaudeAccountSync
         const int LoginMinutes = 20, ManualRouteMinutes = 15;
         public static string Scheme = "claude";
         HashSet<string> wasRunning = new HashSet<string>();
-        Profile pendingRestart;
         string shownSignature;
         bool quitting;
 
@@ -894,6 +951,10 @@ namespace ClaudeAccountSync
             engine = e;
             usageMonitor = new UsageMonitor(engine);
             tokenStatistics = new TokenStatisticsService(engine);
+            networkGuard = new NetworkGuardService(engine.StateDir, engine.Log);
+            networkGuard.StateChanged += OnGuardStateChanged;
+            networkGuard.LockdownTriggered += OnGuardLockdown;
+            networkGuard.StartupGuardRiskDetected += OnGuardStartupRisk;
             usageMonitor.Updated += UsageUpdated;
             emailPrivacy = new EmailPrivacy(engine.StateDir);
             Text = "Claude Switch";
@@ -912,11 +973,35 @@ namespace ClaudeAccountSync
             brand = new Label { Text = "小克办公室", Font = new Font(Theme.SerifFamily, 14f), AutoSize = false, ForeColor = Theme.Ink };
             workspaceLabel = new Label { Text = "CLAUDE", Font = new Font(Theme.SansFamily, 8.5f), AutoSize = true, ForeColor = Theme.Muted };
             accountsNav = new NavButton("账号工位", "accounts") { Selected = true };
-            accountsNav.Click += (s, a) => { ShowTokenStatistics(false); host.Focus(); RefreshCards(); };
+            accountsNav.Click += (s, a) => { ShowView(0); host.Focus(); RefreshCards(); };
             tokenNav = new NavButton("Token 统计", "statistics");
-            tokenNav.Click += (s, a) => { ShowTokenStatistics(true); RefreshTokenStatistics(); };
+            tokenNav.Click += (s, a) =>
+            {
+                if (tokenView.Visible) tokenView.NextComparison();
+                ShowView(1);
+                RefreshTokenStatistics();
+            };
+            guardNav = new NavButton("检查站", "shield");
+            guardNav.Click += (s, a) => { ShowView(2); TriggerGuardCheck(networkGuard.GetConfig().HasBaseline()); };
             tokenView.Visible = false;
             tokenView.RefreshRequested += (s, a) => RefreshTokenStatistics();
+            guardView.Visible = false;
+            guardView.SetHostDriven(true);
+            guardView.CheckNowRequested += (s, a) => TriggerGuardCheck(true);
+            guardView.ManualLockRequested += (s, a) => RunGuardManualLock();
+            guardView.UnlockRequested += (s, a) => RunGuardUnlock(false);
+            guardView.RestoreAndUnlockRequested += (s, a) => RunGuardUnlock(true);
+            guardView.CalibrateRequested += (s, a) => RunGuardCalibrate();
+            guardView.ConfigureRequested += (s, a) => RunGuardConfigure();
+            guardView.FixStartupRequested += (s, a) => RunGuardFixStartup();
+            guardView.AutoGuardToggled += on =>
+            {
+                NetworkGuardActionResult res = networkGuard.SetEnabled(on);
+                ApplyGuardUi(res.State, false);
+                SetStatus(res.Message);
+                if (!res.Ok && on) RunGuardConfigure();
+            };
+            journey.Click += (s, a) => { if (guardLocked) ShowView(2); };
             relayNav = new NavButton("接力记录", "relay") { External = true };
             relayNav.Click += (s, a) => OpenRelayRecords();
             petNav = new NavButton("小克的日常", "pet");
@@ -965,14 +1050,14 @@ namespace ClaudeAccountSync
             };
             status.ForeColor = Theme.Muted; status.AutoEllipsis = true;
 
-            sidebar.Controls.AddRange(new Control[] { brand, workspaceLabel, accountsNav, tokenNav, knowledgeBtn, relayNav, logBtn, petNav, lounge, autostart });
-            Controls.AddRange(new Control[] { sidebar, eyebrow, localSignal, head, sub, journey, sectionHead, emailEye, sectionHint, host, tokenView, autoRelay, bakBtn, syncBtn, status });
+            sidebar.Controls.AddRange(new Control[] { brand, workspaceLabel, accountsNav, tokenNav, guardNav, knowledgeBtn, relayNav, logBtn, petNav, lounge, autostart });
+            Controls.AddRange(new Control[] { sidebar, eyebrow, localSignal, head, sub, journey, sectionHead, emailEye, sectionHint, host, tokenView, guardView, autoRelay, bakBtn, syncBtn, status });
             Relayout();
             Resize += (s, a) => Relayout();
 
             tray.Icon = Icon; tray.Text = "Claude Switch"; tray.ContextMenuStrip = trayMenu; tray.Visible = true;
             tray.DoubleClick += (s, a) => ShowPanel();
-            tray.BalloonTipClicked += (s, a) => { if (pendingRestart != null) { Profile p = pendingRestart; pendingRestart = null; DoRestart(p); } };
+            tray.BalloonTipClicked += (s, a) => { ShowPanel(); NetworkGuardState gs = networkGuard.GetState(); if (gs.Locked || gs.StartupGuardRisk) ShowView(2); };
             StyleMenu(trayMenu);
             trayMenu.Opening += (s, a) => BuildTrayMenu();
 
@@ -998,7 +1083,17 @@ namespace ClaudeAccountSync
             Load += (s, a) => RefreshLiveKnowledge();
             tokenTimer.Interval = 30000;
             tokenTimer.Tick += (s, a) => RefreshTokenStatistics();
-            Load += (s, a) => { RefreshTokenStatistics(); tokenTimer.Start(); };
+            guardTimer.Interval = 2000;
+            guardTimer.Tick += (s, a) => TriggerGuardCheck(false);
+            Load += (s, a) =>
+            {
+                RefreshTokenStatistics();
+                tokenTimer.Start();
+                ApplyGuardUi(networkGuard.GetState(), false);
+                NetworkGuardConfig initGuardCfg = networkGuard.GetConfig();
+                TriggerGuardCheck(initGuardCfg.Enabled && initGuardCfg.HasBaseline());
+                guardTimer.Start();
+            };
             if (background) { ShowInTaskbar = false; WindowState = FormWindowState.Minimized; Load += (s, a) => { Hide(); ShowInTaskbar = true; WindowState = FormWindowState.Normal; }; }
         }
 
@@ -1025,10 +1120,10 @@ namespace ClaudeAccountSync
             int pad = Theme.S(24), side = Theme.S(164), left = side + pad, w = ClientSize.Width, h = ClientSize.Height;
             int mainWidth = Math.Max(Theme.S(400), w - left - pad), footerTop = h - Theme.S(66);
             sidebar.SetBounds(0, 0, side, h);
-            brand.SetBounds(Theme.S(20), Theme.S(23), side - Theme.S(32), Theme.S(32));
-            workspaceLabel.Location = new Point(Theme.S(20), Theme.S(72));
-            NavButton[] navigation = { accountsNav, tokenNav, knowledgeBtn, relayNav, logBtn, petNav };
-            for (int i = 0; i < navigation.Length; i++) navigation[i].SetBounds(Theme.S(12), Theme.S(96 + i * 42), side - Theme.S(24), Theme.S(38));
+            brand.SetBounds(Theme.S(20), Theme.S(20), side - Theme.S(32), Theme.S(32));
+            workspaceLabel.Location = new Point(Theme.S(20), Theme.S(62));
+            NavButton[] navigation = { accountsNav, tokenNav, guardNav, knowledgeBtn, relayNav, logBtn, petNav };
+            for (int i = 0; i < navigation.Length; i++) navigation[i].SetBounds(Theme.S(12), Theme.S(84 + i * 38), side - Theme.S(24), Theme.S(34));
             int loungeTop = Math.Max(Theme.S(356), h - Theme.S(227));
             lounge.SetBounds(Theme.S(12), loungeTop, side - Theme.S(24), Math.Max(0, Math.Min(Theme.S(178), h - Theme.S(49) - loungeTop)));
             autostart.SetBounds(Theme.S(20), h - Theme.S(38), side - Theme.S(34), Theme.S(26));
@@ -1041,6 +1136,7 @@ namespace ClaudeAccountSync
             sectionHint.Location = new Point(w - pad - sectionHint.Width, Theme.S(182));
             host.SetBounds(left, Theme.S(210), mainWidth, Math.Max(0, footerTop - Theme.S(15) - Theme.S(210)));
             tokenView.SetBounds(left, Theme.S(91), mainWidth, Math.Max(0, footerTop - Theme.S(15) - Theme.S(91)));
+            guardView.SetBounds(left, Theme.S(91), mainWidth, Math.Max(0, footerTop - Theme.S(15) - Theme.S(91)));
             autoRelay.Location = new Point(left, footerTop + Theme.S(3));
             localSignal.Location = new Point(autoRelay.Right + Theme.S(16), footerTop + Theme.S(3));
             syncBtn.Location = new Point(w - pad - syncBtn.Width, footerTop);
@@ -1057,15 +1153,299 @@ namespace ClaudeAccountSync
             else SetStatus("还没有接力记录；完成一次任务接力后会保存在这里。");
         }
 
-        void ShowTokenStatistics(bool show)
+        void ShowView(int tab)
         {
-            accountsNav.Selected = !show; tokenNav.Selected = show;
-            host.Visible = journey.Visible = sectionHead.Visible = sectionHint.Visible = !show;
-            tokenView.Visible = show;
-            head.Text = show ? "Token 统计" : "账号工作台";
-            sub.Text = show ? "所有账号合并 · 本机 Claude Code 用量" : "选好下一个工位，带着进度继续。";
-            if (show) tokenView.BringToFront();
+            accountsNav.Selected = tab == 0;
+            tokenNav.Selected = tab == 1;
+            guardNav.Selected = tab == 2;
+            host.Visible = journey.Visible = sectionHead.Visible = sectionHint.Visible = (tab == 0);
+            tokenView.Visible = (tab == 1);
+            guardView.Visible = (tab == 2);
+            if (tab == 0)
+            {
+                head.Text = "账号工作台";
+                sub.Text = "选好下一个工位，带着进度继续。";
+            }
+            else if (tab == 1)
+            {
+                head.Text = "Token 统计";
+                sub.Text = "所有账号合并 · 本机 Claude Code 用量";
+                tokenView.BringToFront();
+            }
+            else
+            {
+                head.Text = "检查站";
+                sub.Text = "两名小克警官巡查 · 哨兵小克持枪守闸，波动或越权立即拉闸锁死";
+                guardView.BringToFront();
+            }
             Relayout();
+        }
+
+        void TriggerGuardCheck(bool forceProbe)
+        {
+            if (IsDisposed || Interlocked.CompareExchange(ref guardTickBusy, 1, 0) != 0) return;
+            if (forceProbe) UI(() => guardView.SetBusy(true));
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { networkGuard.Tick(forceProbe); }
+                catch (Exception ex) { engine.Log("network guard tick: " + ex.Message); }
+                finally
+                {
+                    Interlocked.Exchange(ref guardTickBusy, 0);
+                    if (forceProbe) UI(() => guardView.SetBusy(false));
+                }
+            });
+        }
+
+        void OnGuardStateChanged(NetworkGuardState st)
+        {
+            UI(() => ApplyGuardUi(st, false));
+        }
+
+        void ApplyGuardUi(NetworkGuardState st, bool isBusy)
+        {
+            if (IsDisposed || st == null) return;
+            NetworkGuardConfig cfg = networkGuard.GetConfig();
+            guardView.ApplyState(cfg, st, isBusy);
+            if (st.Locked)
+            {
+                guardNav.CountText = "锁死";
+                guardNav.AlertBadge = true;
+                tray.Text = "Claude Switch · 网络已锁死";
+            }
+            else if (!cfg.HasBaseline())
+            {
+                guardNav.CountText = "待配";
+                guardNav.AlertBadge = false;
+                tray.Text = "Claude Switch";
+            }
+            else if (cfg.Enabled && st.PortMismatch)
+            {
+                guardNav.CountText = "端口";
+                guardNav.AlertBadge = true;
+                tray.Text = "Claude Switch · 代理端口不符";
+            }
+            else if (cfg.Enabled && st.StartupGuardRisk)
+            {
+                guardNav.CountText = "自启";
+                guardNav.AlertBadge = true;
+                tray.Text = "Claude Switch · 发现自启风险";
+            }
+            else if (!string.IsNullOrWhiteSpace(st.PendingWarning))
+            {
+                guardNav.CountText = "预警";
+                guardNav.AlertBadge = true;
+                tray.Text = "Claude Switch · 网络波动预警";
+            }
+            else
+            {
+                guardNav.CountText = cfg.Enabled ? "值守" : "暂停";
+                guardNav.AlertBadge = false;
+                tray.Text = cfg.Enabled ? "Claude Switch · 检查站值守中" : "Claude Switch";
+            }
+            if (!st.Locked && guardAlertDialog != null && !guardAlertDialog.IsDisposed)
+            {
+                try { guardAlertDialog.Close(); } catch { }
+            }
+            SyncGuardPetAlarm(st.Locked, st.LockReason);
+        }
+
+        void SyncGuardPetAlarm(bool locked, string reason)
+        {
+            guardLocked = locked;
+            guardLockReason = reason;
+            if (locked && !alarmActive)
+            {
+                alarmActive = true;
+                inLounge = false;
+                petInteraction.ClearReaction();
+                lounge.ClearInteraction();
+                journey.Cursor = Cursors.Hand;
+                if (!switching)
+                {
+                    pet.State = PetState.Alarm;
+                    SetJourney("小克被警报红灯吓到啦 · 网络已锁死",
+                        string.IsNullOrWhiteSpace(reason) ? "检查站已阻断全部 Claude / Anthropic 流量；点此或左侧「检查站」核验解锁。" : (reason + "（点此前往检查站解锁）"),
+                        PetState.Alarm);
+                    RepaintPet();
+                }
+            }
+            else if (!locked && alarmActive)
+            {
+                alarmActive = false;
+                journey.Cursor = Cursors.Default;
+                if (!switching) RestPet(engine.Find(pet.HomeId), null);
+            }
+        }
+
+        void OnGuardLockdown(NetworkGuardState st)
+        {
+            UI(() =>
+            {
+                if (IsDisposed || st == null) return;
+                ApplyGuardUi(st, false);
+                string reason = string.IsNullOrWhiteSpace(st.LockReason) ? "检测到网络或规则异常，已锁死 Claude / Anthropic 访问。" : st.LockReason;
+                SetStatus("【检查站已锁死】" + reason);
+                try { tray.ShowBalloonTip(15000, "Claude 网络已紧急暂停锁死", reason, ToolTipIcon.Error); } catch { }
+                ShowGuardAlert(st);
+            });
+        }
+
+        void OnGuardStartupRisk(NetworkGuardState st)
+        {
+            UI(() =>
+            {
+                if (IsDisposed || st == null) return;
+                ApplyGuardUi(st, false);
+                string summary = string.IsNullOrWhiteSpace(st.StartupGuardSummary)
+                    ? "检测到 CoworkVMService 或 Claude 自启动未禁用，请前往检查站一键封禁。"
+                    : st.StartupGuardSummary;
+                SetStatus("【防自启预警】" + summary);
+                try { tray.ShowBalloonTip(12000, "发现 Claude / Cowork 自启动风险", summary + "（点此打开检查站一键禁用）", ToolTipIcon.Warning); } catch { }
+            });
+        }
+
+        void ShowGuardAlert(NetworkGuardState st)
+        {
+            if (guardAlertDialog == null || guardAlertDialog.IsDisposed)
+            {
+                guardAlertDialog = new NetworkGuardAlertDialog();
+                guardAlertDialog.OpenShieldClicked += (s, a) => { ShowPanel(); ShowView(2); };
+                guardAlertDialog.UnlockClicked += (s, a) => RunGuardUnlock(false);
+            }
+            guardAlertDialog.UpdateAlert(st, networkGuard.GetConfig());
+            if (!guardAlertDialog.Visible) guardAlertDialog.Show();
+            guardAlertDialog.Activate();
+        }
+
+        void RunGuardManualLock()
+        {
+            guardView.SetBusy(true);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    NetworkGuardActionResult res = networkGuard.ManualLock("由用户在 Claude Switch 中手动触发紧急暂停锁死。");
+                    UI(() =>
+                    {
+                        ApplyGuardUi(res.State, false);
+                        SetStatus(res.Message);
+                        try { tray.ShowBalloonTip(6000, "已暂停锁死 Claude 网络", res.Message, ToolTipIcon.Warning); } catch { }
+                    });
+                }
+                finally { UI(() => guardView.SetBusy(false)); }
+            });
+        }
+
+        void RunGuardUnlock(bool autoRestoreNode)
+        {
+            guardView.SetBusy(true);
+            SetStatus("正在核验 Clash 规则、锁定节点与出口 IP…");
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    NetworkGuardActionResult res = networkGuard.VerifyAndUnlock(autoRestoreNode);
+                    UI(() =>
+                    {
+                        ApplyGuardUi(res.State, false);
+                        SetStatus(res.Message);
+                        if (res.Ok)
+                        {
+                            try { tray.ShowBalloonTip(6000, "Claude 检查站已解锁恢复", res.Message, ToolTipIcon.Info); } catch { }
+                        }
+                        else
+                        {
+                            MessageBox.Show(this.Visible ? (IWin32Window)this : null, res.Message, "暂不能解锁 · 核验未通过",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }
+                    });
+                }
+                finally { UI(() => guardView.SetBusy(false)); }
+            });
+        }
+
+        void RunGuardCalibrate()
+        {
+            NetworkGuardConfig cfg = networkGuard.GetConfig();
+            string groupLabel = string.IsNullOrWhiteSpace(cfg.ManualGroupName) ? "当前自动识别的代理组" : ("「" + cfg.ManualGroupName + "」");
+            bool willAutoEnable = !cfg.HasBaseline();
+            string prompt = "将以 Clash / Mihomo 中 " + groupLabel + " 当前选中的节点、端口和实测出口 IP 作为锁定基准。" +
+                (willAutoEnable ? "\n标定完成后将立即开启实时自动熔断。" : "\n之后若节点切换或出口 IP 变化将立即触发暂停锁死。") +
+                "确认更新？";
+            if (!Dialog.Confirm(this, "标定当前节点", prompt, "确认标定"))
+                return;
+            guardView.SetBusy(true);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    NetworkGuardActionResult res = networkGuard.CalibrateBaseline(willAutoEnable);
+                    UI(() =>
+                    {
+                        ApplyGuardUi(res.State, false);
+                        SetStatus(res.Message);
+                        if (!res.Ok)
+                        {
+                            MessageBox.Show(this, res.Message, "未能自动标定", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                    });
+                }
+                finally { UI(() => guardView.SetBusy(false)); }
+            });
+        }
+
+        void RunGuardConfigure()
+        {
+            NetworkGuardConfig current = networkGuard.GetConfig();
+            using (var dlg = new NetworkGuardSettingsDialog(networkGuard, current))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK || dlg.ResultConfig == null) return;
+                NetworkGuardActionResult res = networkGuard.UpdateConfig(dlg.ResultConfig);
+                ApplyGuardUi(res.State, false);
+                SetStatus(res.Message);
+                if (res.Ok) TriggerGuardCheck(true);
+            }
+        }
+
+        void RunGuardFixStartup()
+        {
+            guardView.SetBusy(true);
+            SetStatus("正在处理当前用户自启项并请求管理员授权禁用系统级 Claude / Cowork 自启…");
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    StartupGuardSnapshot userSnap = networkGuard.EnforceUserStartupGuardNow();
+                    if (userSnap != null && userSnap.NeedsElevation)
+                    {
+                        string psCmd = WindowsNetworkGuardPlatform.BuildElevatedDisableStartupCommand();
+                        string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(psCmd));
+                        var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + encoded)
+                        {
+                            UseShellExecute = true,
+                            Verb = "runas",
+                            WindowStyle = ProcessWindowStyle.Hidden
+                        };
+                        using (Process p = Process.Start(psi))
+                        {
+                            if (p != null) p.WaitForExit();
+                        }
+                    }
+                    NetworkGuardState st = networkGuard.Tick(false);
+                    UI(() =>
+                    {
+                        ApplyGuardUi(st, false);
+                        SetStatus(!st.StartupGuardRisk
+                            ? "已禁用检测到的 Claude / Cowork 开机自启动项。"
+                            : "自启修复已执行，但仍检测到未禁用的自启项，请查看巡检详情。");
+                    });
+                }
+                catch (Exception ex)
+                {
+                    UI(() => { guardView.SetBusy(false); SetStatus("禁用自启失败或已取消授权：" + ex.Message); });
+                }
+            });
         }
 
         void RefreshTokenStatistics()
@@ -1132,6 +1512,20 @@ namespace ClaudeAccountSync
         {
             trayMenu.Items.Clear();
             trayMenu.Items.Add(new ToolStripMenuItem("打开面板", null, (s, a) => ShowPanel()));
+            NetworkGuardConfig gcfg = networkGuard.GetConfig();
+            NetworkGuardState gs = networkGuard.GetState();
+            string guardLabel = gs.Locked
+                ? "检查站：已暂停锁死（点此查看）"
+                : (!gcfg.HasBaseline()
+                    ? "检查站：待绑定节点（点此配置）"
+                    : (gcfg.Enabled
+                        ? ("检查站：值守中" + (string.IsNullOrWhiteSpace(gs.LastObservedExitIp) ? "" : " (" + gs.LastObservedExitIp + ")"))
+                        : "检查站：已暂停（点此查看）"));
+            trayMenu.Items.Add(new ToolStripMenuItem(guardLabel, null, (s, a) => { ShowPanel(); ShowView(2); }));
+            if (gs.Locked)
+                trayMenu.Items.Add(new ToolStripMenuItem("核验并解锁 Claude 网络", null, (s, a) => RunGuardUnlock(false)));
+            else if (gcfg.HasBaseline())
+                trayMenu.Items.Add(new ToolStripMenuItem("一键暂停锁死 Claude 网络", null, (s, a) => RunGuardManualLock()));
             trayMenu.Items.Add(new ToolStripSeparator());
             foreach (Profile p in engine.Profiles.ToList())
             {
@@ -1219,13 +1613,20 @@ namespace ClaudeAccountSync
             SetJourney(signedIn ? "小克正在 " + engine.Display(p) + " 办公" + (refresh ? " · 新进度待载入" : "") : "小克在等你登录 " + engine.Display(p),
                 refresh ? "记录已保存；若 Code 列表未更新，请结束任务后重启这个账号窗口。" :
                 detail ?? (signedIn ? (autoRelay.Checked ? "自动接力已开：保存进度、记忆与 Skills → 确认暂停 → 继续。" : "自动接力已关；只同步记录和本地资料，原任务继续运行。") : "在这个账号窗口完成一次登录，小克就能开始办公。"), pet.State);
-            if (preserveRest)
+            if (preserveRest && !guardLocked)
             {
                 beforeRestState = pet.State; beforeRestHeading = rawJourneyHeading; beforeRestDetail = rawJourneyDetail;
                 pet.State = PetState.Resting;
                 SetJourney("小克在休息区等你", loungeDetail, pet.State);
             }
             else inLounge = false;
+            if (guardLocked && !switching)
+            {
+                pet.State = PetState.Alarm;
+                SetJourney("小克被警报红灯吓到啦 · 网络已锁死",
+                    string.IsNullOrWhiteSpace(guardLockReason) ? "检查站已阻断全部 Claude / Anthropic 流量；点此或左侧「检查站」核验解锁。" : (guardLockReason + "（点此前往检查站解锁）"),
+                    PetState.Alarm);
+            }
             RepaintPet();
         }
 
@@ -1233,6 +1634,7 @@ namespace ClaudeAccountSync
         public void SetResting(bool resting, string detail)
         {
             if (switching) return;
+            if (resting && guardLocked) return;
             if (resting && inLounge && pet.State == PetState.Resting && (string.IsNullOrWhiteSpace(detail) || detail == loungeDetail)) return;
             if (!resting && !inLounge) return;
             petInteraction.ClearReaction();
@@ -1267,6 +1669,7 @@ namespace ClaudeAccountSync
             foreach (Card c in host.Controls.OfType<Card>())
             {
                 c.Resident = c.Row.Profile.Id == pet.HomeId && pet.State != PetState.Walking && pet.State != PetState.Resting;
+                c.Alarm = c.Resident && guardLocked;
                 c.AnimationFrame = pet.Frame; c.Invalidate();
             }
             host.Invalidate();
@@ -1308,7 +1711,7 @@ namespace ClaudeAccountSync
             float x = (mouse.X - position.X) / dpi, y = (mouse.Y - position.Y) / dpi;
             if (x >= 1 && x <= 36 && y >= 5 && y <= 35) return y < 19 ? PetReaction.Pat : PetReaction.Wave;
             // Cup at card (79,38), with a little extra hit area around its visible pixels.
-            if (!petInteraction.IsTea && x >= 51 && x <= 81 && y >= 15 && y <= 47) return PetReaction.Tea;
+            if (pet.State != PetState.Alarm && !petInteraction.IsTea && x >= 51 && x <= 81 && y >= 15 && y <= 47) return PetReaction.Tea;
             return PetReaction.None;
         }
 
@@ -1318,7 +1721,9 @@ namespace ClaudeAccountSync
             surface.Cursor = target == PetReaction.None ? Cursors.Default : Cursors.Hand;
             Card card = surface as Card;
             if (card != null && card.CupHover != (target == PetReaction.Tea)) { card.CupHover = target == PetReaction.Tea; card.Invalidate(); }
-            string hint = target == PetReaction.Pat ? "摸摸小克的头" : target == PetReaction.Wave ? "和小克打个招呼" : target == PetReaction.Tea ? "请小克喝茶" : "";
+            string hint = target == PetReaction.None ? "" :
+                (pet.State == PetState.Alarm ? "小克被警报红灯吓到了，点击查看提示" :
+                (target == PetReaction.Pat ? "摸摸小克的头" : target == PetReaction.Wave ? "和小克打个招呼" : "请小克喝茶"));
             if (petTip.GetToolTip(surface) != hint) petTip.SetToolTip(surface, hint);
         }
 
@@ -1326,7 +1731,13 @@ namespace ClaudeAccountSync
         {
             if (args.Button != MouseButtons.Left) return;
             PetReaction target = PetHit(surface, args.Location);
-            if (target == PetReaction.None || !petInteraction.TryReact(target)) return;
+            if (target == PetReaction.None) return;
+            if (pet.State == PetState.Alarm)
+            {
+                petTip.Show("呜哇警报红灯亮啦！快去「检查站」核验解锁吧！", surface, new Point(Math.Max(0, args.X), Math.Max(0, args.Y - Theme.S(28))), 2200);
+                return;
+            }
+            if (!petInteraction.TryReact(target)) return;
             petTip.Show(petInteraction.Message, surface, new Point(Math.Max(0, args.X), Math.Max(0, args.Y - Theme.S(28))), 1800);
             RepaintPet();
         }
@@ -1341,7 +1752,7 @@ namespace ClaudeAccountSync
                 var map = processProfiles;
                 if (map.TryGetValue((int)pid, out id) && id != pet.HomeId) RestPet(engine.Find(id), "小克跟着你来到这个账号。点切换时会自动打包同步。");
             }
-            bool shouldRest = activity.Update(DateTime.UtcNow, IdleActivity.IsUsingClaude(processProfiles.Keys), backgroundBusy, switching);
+            bool shouldRest = !guardLocked && activity.Update(DateTime.UtcNow, IdleActivity.IsUsingClaude(processProfiles.Keys), backgroundBusy, switching);
             if (!switching && shouldRest != (pet.State == PetState.Resting))
                 SetResting(shouldRest, "暂时没在使用 Claude，小克喝杯茶等你。任务状态不会因此改变。");
             // Keep tracking the active Claude window in the tray, but do not paint hidden animation.
@@ -1356,6 +1767,7 @@ namespace ClaudeAccountSync
             }
             else petInteraction.Advance(null);
             RepaintPet();
+            if (guardView.Visible) guardView.AdvanceHostFrame();
         }
 
         void SwitchPhase(string phase)
@@ -1408,7 +1820,18 @@ namespace ClaudeAccountSync
             foreach (Instance instance in running)
             {
                 Profile owner = engine.Profiles.FirstOrDefault(p => App.Belongs(instance, p));
-                if (owner != null) mapping[instance.Pid] = owner.Id;
+                if (owner == null) continue;
+                mapping[instance.Pid] = owner.Id;
+                if (instance.StartedUtc <= panelStartedUtc) continue;
+                lock (lastDesktopStart)
+                {
+                    DateTime last;
+                    if (lastDesktopStart.TryGetValue(owner.Id, out last) && instance.StartedUtc <= last) continue;
+                    lastDesktopStart[owner.Id] = instance.StartedUtc;
+                }
+                // A sampled parent is a clue, not proof of a user gesture. Never record command lines or links.
+                engine.Log("观察到 Claude 主进程启动，工位 " + owner.Id + "，启动时间 " +
+                    instance.StartedUtc.ToLocalTime().ToString("HH:mm:ss") + "，父进程类别 " + App.ParentKind(instance));
             }
             processProfiles = mapping;
             try { engine.LearnIdentities(); } catch (Exception ex) { engine.Log("identify: " + ex.Message); }
@@ -1426,7 +1849,7 @@ namespace ClaudeAccountSync
                 r.UsageSignature = UsagePanel.Description(r.Usage, r.UsageMessage);
                 r.Badge = active != null && engine.IsDuplicate(p) ? "和另一张卡是同一个账号" : (on ? "运行中" : (active == null ? "未登录" : (noDir ? "待新建会话" : null)));
                 string mail = engine.EmailOf(active);
-                string who = active == null ? null : (mail == null ? "邮箱未识别" : (mail == r.Name ? active.Substring(0, 8) : mail));
+                string who = active == null ? null : (mail == null ? "已登录 · 邮箱待识别" : (mail == r.Name ? active.Substring(0, 8) : mail));
                 if (active == null) r.Sub = "未确认登录 · 请在这个独立窗口登录要添加的账号";
                 else if (noDir) r.Sub = who + " · 新建一个 Code 会话后才能同步";
                 else r.Sub = who + " · " + count + " 个会话" + (lastAt == 0 ? "" : " · 最近 " + DateTimeOffset.FromUnixTimeMilliseconds(lastAt).LocalDateTime.ToString("MM-dd HH:mm"));
@@ -1519,6 +1942,8 @@ namespace ClaudeAccountSync
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("只切换（原任务继续运行）", null, (s, a) => DoSwitch(p, false, false)));
             m.Items.Add(side);
+            if (on && refreshProcesses.ContainsKey(p.Id))
+                m.Items.Add(new ToolStripMenuItem("重启这个账号窗口以载入进度", null, (s, a) => DoRestart(p)));
             m.Items.Add(new ToolStripSeparator());
             m.Items.Add(new ToolStripMenuItem("重命名", null, (s, a) => DoRename(p)));
             var rm = new ToolStripMenuItem("从列表移除", null, (s, a) => DoRemove(p)) { Enabled = p.Id != "default" };
@@ -1579,7 +2004,7 @@ namespace ClaudeAccountSync
 
         void PasteCallback(Profile p)
         {
-            if (!App.Instances().Any(i => App.Belongs(i, p)))
+            if (App.OpenLoginWindow(p) == null)
             {
                 SetStatus("请先打开这个账号窗口，并在其中发起登录，再粘贴本次授权链接。");
                 return;
@@ -1588,14 +2013,15 @@ namespace ClaudeAccountSync
                 "在浏览器授权完成页复制“打开 Claude”的链接地址（claude:// 开头），粘贴到这里：", "");
             if (string.IsNullOrWhiteSpace(value)) return;
             value = value.Trim();
-            if (!App.ValidCallback(value, Scheme)) { SetStatus("链接无效：请复制 claude:// 开头的完整链接，不是浏览器地址栏的网址。"); return; }
+            if (!App.IsLoginCallback(value, Scheme)) { SetStatus("请复制本次 Claude 桌面登录的完整授权链接。"); return; }
             string callback = value;
             Background(() =>
             {
                 try
                 {
-                    App.ForwardCallback(p, App.FindExe(App.Instances()), callback, Scheme);
-                    UI(() => SetStatus("授权已送到所选窗口，等待 Claude 确认登录。"));
+                    bool sent = CallbackRoute.DeliverLogin(engine, p, callback, Scheme, false, App.OpenLoginWindow,
+                        account => true, App.ForwardCallback);
+                    UI(() => SetStatus(sent ? "授权已送到所选窗口，等待 Claude 确认登录。" : "授权未送达。请先手动打开此账号并重新发起登录。"));
                 }
                 catch { UI(() => SetStatus("授权链接未能送达，请重新发起登录。")); }
             }, true);
@@ -1724,7 +2150,7 @@ namespace ClaudeAccountSync
             {
                 string exe = App.FindExe(App.Instances());
                 Invoke((Action)(() => BeginLogin(p, exe)));
-                App.Launch(p, exe);
+                App.Launch(engine, p, exe, AccountOpenReason.AddAndLogin);
                 App.WaitForProfile(p);
             }, true);
         }
@@ -1756,9 +2182,8 @@ namespace ClaudeAccountSync
                 usageMonitor.RefreshAsync().Wait();
                 UsageHistoryResult result = usageMonitor.Read(p);
                 UI(() => Dialog.ShowUsage(this, "额度详情 · " + engine.Display(p), result.Snapshot, result.Message,
-                    "打开此账号的 Claude → 设置 → 用量，或 Code 右下角的用量详情，小克会自动读取已用、剩余和重置说明。" +
-                    "\r\n普通 Code 页面读取底部按钮显示的五小时或每周额度；展开用量详情可读取两项。收起后，未显示的一项保留原读取时间。" +
-                    "\r\n读取时间表示观察页面的时间，不是服务端更新时间；未打开的账号保留历史记录。不会暂停或启动任务。"));
+                    "打开此账号的 Claude → 设置 → 用量，或展开 Code 右下角的用量详情。小克会分别读取五小时和每周额度，显示页面给出的重置时间或首次使用说明。" +
+                    "\r\n“上次显示”表示先前从这个账号页面读到的说明。只有本地使用比例时，无法确定重置时间。"));
             }, true);
         }
 
@@ -1810,22 +2235,52 @@ namespace ClaudeAccountSync
         {
             refreshProcesses[p.Id] = ProfileProcesses(p.Id);
             if (!switching && pet.HomeId == p.Id) RestPet(p, null);
-            pendingRestart = p;
-            tray.ShowBalloonTip(10000, DisplayText("已同步 " + n + " 个会话到 " + engine.Display(p)), "它正在运行，重启后才能看到。点这里重启（会先确认）。", ToolTipIcon.Info);
+            tray.ShowBalloonTip(10000, DisplayText("已同步 " + n + " 个会话到 " + engine.Display(p)), "点此查看工作台。需要重新载入进度时，可在这个账号的菜单中选择重启。", ToolTipIcon.Info);
         }
 
         void DoRestart(Profile p)
         {
+            if (switching) return;
+            string reported;
+            if (!refreshProcesses.TryGetValue(p.Id, out reported) || string.IsNullOrEmpty(reported)) return;
+            int expectedPid;
+            DateTime started;
+            if (!int.TryParse(reported, out expectedPid) || !TryWindowStart(expectedPid, out started))
+            {
+                SetStatus("找不到原来的账号窗口，已取消重启。");
+                return;
+            }
             if (!Dialog.Confirm(this, "重启 " + engine.Display(p), "Claude 窗口会被强制关闭后重新打开，正在运行的会话和任务会中断，对话记录不会丢。", "重启")) return;
             Background(() =>
             {
-                List<Instance> running = App.Instances();
-                string exe = App.FindExe(running);
-                foreach (Instance i in running.Where(i => App.Belongs(i, p))) App.Kill(i);
+                var matching = App.Instances().Where(i => App.Belongs(i, p)).ToList();
+                DateTime activeSince;
+                if (matching.Count != 1 || matching[0].Pid != expectedPid || !TryWindowStart(expectedPid, out activeSince) || started != activeSince)
+                    throw new IOException("等待重启时原窗口已关闭或变更，已取消重启。");
+                Instance original = matching[0];
+                App.Kill(original);
                 Thread.Sleep(2000);
                 engine.Sync(p, false);
-                App.Launch(p, exe);
+                if (!App.Instances().Any(i => App.Belongs(i, p)))
+                    App.Launch(engine, p, original.Exe, AccountOpenReason.ConfirmedRestart);
             }, true);
+        }
+
+        static bool TryWindowStart(int pid, out DateTime started)
+        {
+            started = default(DateTime);
+            try
+            {
+                using (var process = Process.GetProcessById(pid))
+                {
+                    if (process.MainWindowHandle == IntPtr.Zero) return false;
+                    started = process.StartTime.ToUniversalTime();
+                    return true;
+                }
+            }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (System.ComponentModel.Win32Exception) { return false; }
         }
 
         void RefreshLiveKnowledge()
@@ -1893,6 +2348,14 @@ namespace ClaudeAccountSync
         protected override void Dispose(bool disposing)
         {
             if (disposing) usageMonitor.Updated -= UsageUpdated;
+            if (disposing)
+            {
+                networkGuard.StateChanged -= OnGuardStateChanged;
+                networkGuard.LockdownTriggered -= OnGuardLockdown;
+                networkGuard.StartupGuardRiskDetected -= OnGuardStartupRisk;
+                guardTimer.Dispose();
+                if (guardAlertDialog != null && !guardAlertDialog.IsDisposed) guardAlertDialog.Dispose();
+            }
             if (disposing) tokenTimer.Dispose();
             if (disposing) petTimer.Dispose();
             if (disposing) petTip.Dispose();

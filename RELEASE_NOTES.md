@@ -1,5 +1,39 @@
 # Release notes
 
+## v1.2.0 · 检查站、缓存额度与安全加固 / Network Checkpoint, Cached Usage & Hardening
+
+### 中文
+
+- **通用网络检查站（Network Guard）**：
+  - 左栏新增「检查站」页面与托盘快捷入口，附带像素小克警官巡逻、哨兵守闸拉闸与主工位警报红灯动效。
+  - 完全去除个人节点硬编码，适配任意 Clash Verge Rev 管道与本地 Mihomo / Clash HTTP 控制接口（`127.0.0.1` / `localhost`）；同时支持单组模式与双组门控模式。
+  - 新增「配置节点与规则」弹窗与「标定当前节点」一键绑定，自动拉取本机 Clash 全部选择组与节点，并支持探测出口 IP、自定义端口/进程/禁止项及节点与 IP 严格锁开关。首次运行默认处于只读待配置状态，不误报、不弹窗。
+  - 开启自动熔断后，检测到 Clash 离线、端口归属变化、模式非 `rule`、节点漂移/误入直连或自动选择、存在违规 Claude/Anthropic 活跃连接、出口 IP 变化或连续波动超时时，立即切至 `REJECT`（若支持）并切断活跃连接，锁死状态持久化并在核验全部通过后才解锁。
+  - 新增 `CoworkVMService`、MSIX `ClaudeStartup` 与启动项巡检（自动忽略 `claude-switch` 自身），支持按需一键禁用。
+- **缓存额度与多语言界面支持**：
+  - 支持只读解析独立账号目录 `Cache\Cache_Data` 中的 `/api/oauth/profile` 与 `/api/organizations/<org>/usage` 缓存响应（支持 gzip、Brotli 及 Windows 自带 Zstd），账号窗口关闭时仍可读取带原时间戳的额度与邮箱。
+  - 扩展桌面端额度控件识别，覆盖繁体中文、英文与简体中文、多窗口合并、拆分重置说明及首次消息前状态，保留独立观测时间并防止过期误判。
+- **Token 统计 18 种趣味参照**：
+  - 升级为 18 种趣味参照洗牌轮换（《小王子》、《静夜思》、《千字文》、稿纸、4K 星空图等），按所选时段总 Token（含缓存）换算，悬停可查假设与精确算式。
+- **登录回调、命令行与接力安全加固**：
+  - 严格校验官方登录回调路由与面板进程令牌，投递前弹出确认，阻止非登录链接或过期票据打开关闭的账号。
+  - 命令行 `--open` / `--switch` 增加交互终端确认；重启账号严格核验原 PID 与进程启动时间；日志不再记录明文邮箱。
+  - 空闲任务接力不再强行激活原窗口，并改用现有窗口导航避免误重建已关闭实例。
+
+### English
+
+- **Universal Network Checkpoint (Network Guard)**:
+  - New **检查站** tab and tray controls with animated pixel patrol officers, sentry barrier lever, and workstation alarm states.
+  - Adapts to any user's Clash Verge Rev named pipe or loopback Mihomo/Clash HTTP controller (`127.0.0.1` / `localhost`), supporting both single-group and optional two-stage gate setups with zero hardcoded personal nodes or IPs.
+  - Starts safely in passive unconfigured mode; bind your own proxy group, node, and exit IP via **配置节点与规则** or **标定当前节点** before enabling automatic lockdown on proxy outage, mode/node/IP drift, rule violations, or consecutive probe failures.
+  - Includes read-only startup inspection for `CoworkVMService`, MSIX `ClaudeStartup`, and autostart entries (excluding `claude-switch` itself) with optional one-click disable.
+- **Cached Quota & Multilingual Desktop Usage**:
+  - Read-only Chromium blockfile cache lookup for `/api/oauth/profile` and `/api/organizations/<org>/usage` (gzip, Brotli, and Windows inbox Zstd), plus Traditional Chinese / English / Simplified Chinese UIA quota controls and dated reset expiration.
+- **18 Rotating Token Comparisons**:
+  - Shuffled deck of 18 intuitive comparisons over total tokens (including cache) with hover formulas.
+- **Login Callback, CLI & Relay Hardening**:
+  - Strict login route allowlist, process-bound tickets with confirmation before delivery, interactive confirmation for `--open`/`--switch`, email redaction in logs, and non-disruptive idle relay handling.
+
 ## v1.1.0 · 小克的办公室 / Little Ke’s Office
 
 作者的 Claude 账号被封禁了，于是给小克留了一张旧办公桌。

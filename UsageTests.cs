@@ -32,6 +32,14 @@ namespace ClaudeAccountSync
                         updated.GetPixel(150, 30).ToArgb() == Theme.Green.ToArgb() && updated.GetPixel(362, 30).ToArgb() == Theme.Green.ToArgb(),
                         "quota-only card refresh paints87/84 without re-enabling handoff-disabled account actions");
                 }
+                var newAccount = UsageParser.Parse("{\"five_hour\":{\"utilization\":0},\"seven_day\":{\"utilization\":0,\"reset_text\":\"周五 22:00 重置\"}}",
+                    sample.ProfileId, sample.AccountId, UsageSource.DesktopUi, time.AddSeconds(-10));
+                var history = UsageParser.Parse("{\"five_hour\":{\"utilization\":0},\"seven_day\":{\"utilization\":0}}",
+                    newAccount.ProfileId, newAccount.AccountId, UsageSource.DesktopHistory, time);
+                card.UpdateUsage(UsageMonitor.PreferNewest(newAccount, history), null);
+                string[] lines = usage.AccessibleDescription.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                Check(lines[0].Contains("历史记录未提供重置时间") && lines[1].Contains("上次显示 · 周五 22:00 重置"),
+                    "account card retains a verified weekly reset when both zero-percent history rows arrive and the session has no time");
             }
             using (var panel = new UsagePanel { Width = 400 })
             using (var image = new Bitmap(400, panel.Height))
@@ -124,12 +132,36 @@ namespace ClaudeAccountSync
             var english = parse("{\"five_hour\":{\"utilization\":15,\"reset_text\":\"Resets Monday at 12:30 AM\"}}");
             Check(english.FiveHour.ResetText == "Resets Monday at 12:30 AM" && !english.FiveHour.ResetsAt.HasValue, "English reset phrase remains source text");
             Check(parse("{\"five_hour\":{\"reset_text\":\"Resets\\nprivate details\"}}").FiveHour.ResetText == null && parse("{\"five_hour\":{\"reset_text\":\"user@example.test reset\"}}").FiveHour.ResetText == null, "reset fallback rejects unrelated multiline or email content");
+            var firstMessage = UsageParser.Parse("{\"five_hour\":{\"utilization\":0,\"reset_text\":\"Starts with your first message\"}}", "default", account, UsageSource.DesktopUi, now);
+            Check(UsageDisplay.MeterLine(firstMessage, "five_hour", now).Contains("Starts with your first message") && !firstMessage.FiveHour.ResetsAt.HasValue,
+                "a verified first-use explanation is displayed without starting an imaginary reset clock");
+            Check(parse("{\"five_hour\":{\"utilization\":1,\"reset_text\":\"Starts with your first message\"}}").FiveHour.ResetText == null,
+                "positive usage cannot inherit a first-use explanation");
+            Check(UsageParser.FirstMessageReset("在您发送第一条消息后开始计算。") && UsageParser.FirstMessageReset("首次发送消息后开始计时") &&
+                UsageParser.ResetPhrase("https://example.test/reset/123") == null, "localized first-message captions match while a reset link is never stored as a time");
+            var onlyHistory = UsageParser.Parse("{\"five_hour\":{\"utilization\":0},\"seven_day\":{\"utilization\":0}}", "default", account, UsageSource.DesktopHistory, now);
+            Check(UsageDisplay.MeterLine(onlyHistory, "seven_day", now).Contains("历史记录未提供重置时间") && onlyHistory.Weekly.ResetText == null && !onlyHistory.Weekly.ResetsAt.HasValue,
+                "a zero percentage in percentage-only history never invents a timer or first-message status");
+            var retained = parse("{\"five_hour\":{\"utilization\":20,\"reset_text\":\"Resets in 30 minutes\",\"reset_observed_at\":\"2026-11-08T13:55:00Z\"}}");
+            string retainedCache = Path.Combine(temporaryRoot, "retained-reset");
+            UsageStore.Save(retainedCache, retained);
+            retained = UsageStore.Read(retainedCache, "default", account);
+            Check(retained.FiveHour.ResetObservedAt == now.AddMinutes(-5) && UsageDisplay.ResetDescription(retained.FiveHour, now, retained).StartsWith("上次显示"),
+                "reused reset wording keeps its original observation time through storage and display");
+            Check(UsageDisplay.ResetDescription(retained.FiveHour, now.AddHours(5), retained).Contains("已过期"),
+                "old unanchored wording is retired at a full period even with no later samples");
+            Check(Rejects(() => parse("{\"five_hour\":{\"utilization\":20,\"reset_text\":\"Resets in 30 minutes\",\"reset_observed_at\":\"2026-11-09T14:00:00Z\"}}")),
+                "reset metadata cannot be dated later than its own window observation");
             string nativeCache = Path.Combine(temporaryRoot, "native"); UsageStore.Save(nativeCache, native);
             var nativeRead = UsageStore.Read(nativeCache, "default", account);
             Check(nativeRead.FiveHour.ResetText == native.FiveHour.ResetText && nativeRead.Weekly.ResetText == native.Weekly.ResetText, "raw reset phrases survive own cache without date conversion");
             native.Weekly.ObservedAt = now.AddMinutes(-10); native.Weekly.Source = UsageSource.DesktopHistory;
             Check(UsageDisplay.IsCurrent(native, native.FiveHour, now) && !UsageDisplay.IsCurrent(native, native.Weekly, now), "live five-hour update cannot refresh independently old weekly observation");
             Check(UsageDisplay.MeterLine(native, "seven_day", now).Contains("上次已用") && UsageDisplay.Freshness(native, now).Contains("待刷新"), "mixed observations identify stale weekly and overall refresh need");
+            string mixedTimes = UsageDisplay.Freshness(native, now);
+            Check(mixedTimes.Contains("5 小时 " + now.ToLocalTime().ToString("HH:mm") + " 读取") &&
+                mixedTimes.Contains(now.AddMinutes(-10).ToLocalTime().ToString("HH:mm") + " 历史，待刷新"),
+                "the mixed card identifies the native session read time separately from the older weekly history");
             UsageStore.Save(nativeCache, native); nativeRead = UsageStore.Read(nativeCache, "default", account);
             Check(nativeRead.Weekly.ObservedAt == now.AddMinutes(-10) && nativeRead.Weekly.Source == UsageSource.DesktopHistory && UsageDisplay.WindowObservedAt(nativeRead, nativeRead.FiveHour) == now, "per-window time and provenance survive cache while omitted time falls back");
             native.Weekly.ObservedAt = now;

@@ -43,6 +43,21 @@ namespace ClaudeAccountSync
 
         static void TestHandoff(string root)
         {
+            const string store = @"D:\WindowsApps\Claude_1.0_x64__test\app\Claude.exe";
+            Check(App.IsDesktopProcess(store, "Claude.exe"), "Store desktop main process can own the default window");
+            Check(App.IsDesktopProcess(@"C:\Local\AnthropicClaude\app-1.2.3\claude.exe", @"Claude.exe --user-data-dir=C:\profile"), "unpackaged desktop can own its explicit profile");
+            Check(!App.IsDesktopProcess(@"C:\Local\AnthropicClaude\resources\bin\claude.exe", "claude.exe"), "bundled CLI cannot masquerade as the default desktop");
+            Check(!App.IsDesktopProcess(@"D:\WindowsApps\Other_1\app\Claude.exe", "Claude.exe"), "an unrelated package cannot own a Claude window");
+            foreach (var mode in new[] { "--type=renderer", "--type gpu-process", "--output-format stream-json", "--run-as-node" })
+                Check(!App.IsDesktopProcess(store, "Claude.exe " + mode), "desktop helper excluded from the account roster: " + mode);
+            using (var output = new StringWriter())
+            {
+                Check(!Program.ConfirmCommandOpen(false, false, "Fixture", output, () => { throw new Exception("must never read unattended input"); }), "an unattended open command cannot launch a profile");
+                Check(!Program.ConfirmCommandOpen(true, true, "Fixture", output, () => "OPEN"), "a side-by-side confirmation cannot close other windows");
+                Check(!Program.ConfirmCommandOpen(true, false, "Fixture", output, () => null), "terminal EOF cancels account launch");
+                Check(Program.ConfirmCommandOpen(true, false, "Fixture", output, () => "OPEN"), "explicit interactive open remains available");
+                Check(Program.ConfirmCommandOpen(true, true, "Fixture", output, () => "SWITCH"), "interactive switch requires its own confirmation");
+            }
             root = Path.Combine(root, "handoff");
             var e = new Engine(Path.Combine(root, "first"), true, Path.Combine(root, "cli"), Path.Combine(root, "state"));
             Profile first = e.Profiles[0], second = e.AddProfile("Destination");
@@ -102,6 +117,68 @@ namespace ClaudeAccountSync
             r = App.PrepareSwitch(e, notReady, false);
             Check(r.Waiting != null && r.Actions.Count == 0, "handoff without sign-in reports waiting, not success");
         }
+        static void TestLoginGate(Engine e, Profile target, string scheme)
+        {
+            string google = scheme + "://login/google-auth?code=fixture&hop_nonce=fixture";
+            Check(App.IsLoginCallback(google, scheme), "accepts the Desktop Google login return");
+            Check(App.IsLoginCallback(scheme + "://claude.ai/magic-link#fixture:fixture", scheme), "accepts an email login return");
+            Check(App.IsLoginCallback(scheme + "://claude.ai/sso-callback?state=test&code=fixture", scheme), "accepts an SSO login return");
+            Check(App.IsLoginCallback(scheme + "://claude.ai/sso-callback?error=cancelled", scheme), "accepts an SSO error return");
+            foreach (string suffix in new[] { "://code/continue?session=fixture", "://claude.ai/chat/fixture",
+                "://hotkey/", "://login/google-auth?code=", "://example.invalid/google-auth?code=fixture",
+                "://other@login/google-auth?code=fixture", "://claude.ai/sso-callback/other?code=fixture",
+                "://login/a/../google-auth?code=fixture", "://claude.ai/magic-link#incomplete" })
+                Check(!App.IsLoginCallback(scheme + suffix, scheme), "unrelated and incomplete login links are ignored");
+
+            int sends = 0, finds = 0;
+            var instance = new Instance { Pid = 42, LoginWindow = new IntPtr(100), Exe = "fictional-login-window" };
+            Func<Profile, Instance> sameWindow = p => instance;
+            Func<Profile, bool> allow = p => true;
+            Func<Profile, bool> unexpected = p => { throw new Exception("unexpected consent prompt"); };
+            Action<Profile, string, string, string> send = (p, file, value, kind) => {
+                if (p != target || file != instance.Exe || value != google || kind != scheme) throw new Exception("wrong delivery");
+                sends++;
+            };
+            Check(!CallbackRoute.DeliverLogin(e, e.Find("default"), google, scheme, true, sameWindow, unexpected, send),
+                "an external login return never falls back to an unarmed default account");
+            Check(!CallbackRoute.DeliverLogin(e, target, scheme + "://hotkey/", scheme, true, sameWindow, unexpected, send),
+                "ordinary links during a sign-in do not show a prompt or start a window");
+            Check(!CallbackRoute.DeliverLogin(e, target, google, scheme, true, p => null, unexpected, send),
+                "an authorized callback cannot start a closed profile");
+            Check(!CallbackRoute.DeliverLogin(e, target, google, scheme, true, sameWindow, p => false, send),
+                "declining delivery leaves the current window alone");
+            Check(!CallbackRoute.DeliverLogin(e, target, google, scheme, true, p => ++finds == 1 ? instance : null, allow, send),
+                "closing the target during consent cancels delivery");
+            finds = 0;
+            Check(!CallbackRoute.DeliverLogin(e, target, google, scheme, true,
+                p => ++finds == 1 ? instance : new Instance { Pid = 43, Exe = instance.Exe }, allow, send),
+                "a replacement window process cannot inherit pending approval");
+            finds = 0;
+            Check(!CallbackRoute.DeliverLogin(e, target, google, scheme, true,
+                p => ++finds == 1 ? instance : new Instance { Pid = instance.Pid, LoginWindow = new IntPtr(101), Exe = instance.Exe }, allow, send),
+                "another window in the same process cannot inherit pending approval");
+            string path = Path.Combine(e.StateDir, "callback-target.json");
+            string original = File.ReadAllText(path);
+            var json = new JavaScriptSerializer();
+            var ticket = json.Deserialize<Dictionary<string, object>>(original);
+            try
+            {
+                Check(!CallbackRoute.DeliverLogin(e, target, google, scheme, true, sameWindow, p => {
+                    ticket["attempt"] = Guid.NewGuid().ToString("N");
+                    File.WriteAllText(path, json.Serialize(ticket));
+                    return true;
+                }, send), "an earlier sign-in prompt cannot use a newly armed ticket");
+                ticket["ownerStart"] = "1";
+                File.WriteAllText(path, json.Serialize(ticket));
+                Check(!CallbackRoute.CanDispatch(e, target, scheme), "tickets from a stopped panel or reused PID are refused");
+            }
+            finally { File.WriteAllText(path, original); }
+            Check(!CallbackRoute.DeliverLogin(e, target, google, scheme, false, p => null, unexpected, send),
+                "pasting a login URL cannot reopen a closed account");
+            Check(sends == 0 && CallbackRoute.DeliverLogin(e, target, google, scheme, true, sameWindow, allow, send) && sends == 1,
+                "only a confirmed authorized login can be delivered to its still-open profile");
+        }
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -158,6 +235,7 @@ namespace ClaudeAccountSync
                 Check(route.RouteVerified, "Windows resolves the temporary scheme to the unpackaged broker");
                 Check(CallbackRoute.CanDispatch(e, second, scheme), "selected profile callback allowed");
                 Check(CallbackRoute.DispatchTarget(e, scheme) == second, "permanent protocol handler honors pending profile");
+                TestLoginGate(e, second, scheme);
                 Check(!CallbackRoute.CanDispatch(e, first, scheme), "wrong profile callback refused");
                 Check(!CallbackRoute.CanDispatch(e, second, "different"), "wrong scheme callback refused");
                 Check(route.Tick() == null && route.Active, "stale UUID cannot prematurely restore callback");
@@ -166,13 +244,13 @@ namespace ClaudeAccountSync
                 using (var k = Registry.CurrentUser.OpenSubKey(key + @"\shell\open\command"))
                     Check((string)k.GetValue("") == original, "original callback restored exactly");
                 Check(!CallbackRoute.CanDispatch(e, second, scheme), "completed callback ticket revoked");
-                Check(CallbackRoute.DispatchTarget(e, scheme) == first, "ordinary links fall back to default after login");
+                Check(CallbackRoute.DispatchTarget(e, scheme) == null, "ordinary links do not open any account after login");
                 Config(second, id1, "false"); route.Start(second, @"C:\fake\Claude.exe", true, 20); Config(second, id1, "true");
                 route.Tick(); route.Tick();
                 Check(route.Tick() == "duplicate", "duplicate login is not reported as a second account");
                 route.Start(second, @"C:\fake\Claude.exe", false, -1);
                 Check(!CallbackRoute.CanDispatch(e, second, scheme), "expired callback rejected");
-                Check(CallbackRoute.DispatchTarget(e, scheme) == first, "expired pending profile cannot hijack later ordinary links");
+                Check(CallbackRoute.DispatchTarget(e, scheme) == null, "expired pending profile cannot activate the default or any other account");
                 Check(route.Tick() == "expired", "expired route restored");
                 route.Start(second, @"C:\fake\Claude.exe", false, 20);
                 var recovery = new CallbackRoute(e, scheme); recovery.RecoverStale();
@@ -198,9 +276,12 @@ namespace ClaudeAccountSync
                 passed += UsageHistoryReaderTests.Run(Path.Combine(root, "usage-history"));
                 passed += UsageDesktopReaderTests.Run(Path.Combine(root, "usage-desktop"));
                 passed += UsageMonitorTests.Run(Path.Combine(root, "usage-monitor"));
+                passed += ClaudeHttpCacheTests.Run(Path.Combine(root, "http-cache"));
+                passed += ClaudeCachedUsageTests.Run(Path.Combine(root, "cached-usage"));
                 passed += TokenStatisticsTests.Run(Path.Combine(root, "token-statistics"));
                 passed += PetInteractionTests.Run();
                 passed += OfficeTests.Run();
+                passed += NetworkGuardTests.Run(Path.Combine(root, "network-guard"));
                 const string localTask = "local_11111111-1111-4111-8111-111111111111";
                 Check(RelayUi.UrlIdentifiesSession("https://claude.ai/epitaxy/" + localTask, localTask), "relay UI accepts exact Code session URL");
                 Check(!RelayUi.UrlIdentifiesSession("https://claude.ai/chat/" + localTask, localTask), "relay UI rejects Chat session URL");

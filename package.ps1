@@ -1,4 +1,4 @@
-param([switch]$SkipBuild, [string]$Version = '1.1.0')
+param([switch]$SkipBuild, [string]$Version = '1.2.0')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 

@@ -25,7 +25,7 @@ namespace ClaudeAccountSync
         {
             public IntPtr Window;
             public int Pid;
-            public string LocalId;
+            public string LocalId, Exe;
         }
 
         sealed class Node
@@ -34,7 +34,7 @@ namespace ClaudeAccountSync
             public Node Parent;
             public ControlType Type;
             public string Kind, Name, Url;
-            public bool Enabled, Heading, Navigation;
+            public bool Enabled, Heading, Navigation, TaskList;
         }
 
         sealed class Selection
@@ -46,6 +46,7 @@ namespace ClaudeAccountSync
         [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
         [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int command);
         [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
 
@@ -92,8 +93,8 @@ namespace ClaudeAccountSync
                         process.Refresh();
                         IntPtr hwnd = process.MainWindowHandle;
                         uint owner;
-                        if (hwnd != IntPtr.Zero && GetWindowThreadProcessId(hwnd, out owner) != 0 && owner == (uint)instance.Pid)
-                            matches.Add(new Binding { Window = hwnd, Pid = instance.Pid });
+                        if (hwnd != IntPtr.Zero && IsWindowVisible(hwnd) && GetWindowThreadProcessId(hwnd, out owner) != 0 && owner == (uint)instance.Pid)
+                            matches.Add(new Binding { Window = hwnd, Pid = instance.Pid, Exe = instance.Exe });
                     }
                 }
                 catch (ArgumentException) { }
@@ -107,7 +108,7 @@ namespace ClaudeAccountSync
         {
             Check(profile);
             uint owner;
-            if (binding == null || GetWindowThreadProcessId(binding.Window, out owner) == 0 || owner != (uint)binding.Pid)
+            if (binding == null || !IsWindowVisible(binding.Window) || GetWindowThreadProcessId(binding.Window, out owner) == 0 || owner != (uint)binding.Pid)
                 throw new IOException("Claude 窗口已关闭或改变，已停止自动接力。");
         }
 
@@ -125,23 +126,11 @@ namespace ClaudeAccountSync
             throw new IOException("Windows 未允许聚焦所选账号窗口，自动接力已停下；请打开该窗口后重试。");
         }
 
-        Binding EnsureWindow(Profile profile, string exe)
+        Binding RequireWindow(Profile profile)
         {
             Check(profile);
             Binding binding = FindWindow(profile);
-            if (binding == null)
-            {
-                App.Launch(profile, exe);
-                App.WaitForProfile(profile);
-                var wait = Stopwatch.StartNew();
-                while (binding == null && wait.ElapsedMilliseconds < 10000)
-                {
-                    Check(profile);
-                    binding = FindWindow(profile);
-                    if (binding == null) Thread.Sleep(200);
-                }
-            }
-            if (binding == null) throw new IOException("未找到所选账号的 Claude 主窗口。");
+            if (binding == null) throw new IOException("所选账号窗口已关闭。请手动打开窗口后再接力。");
             Focus(profile, binding);
             return binding;
         }
@@ -150,11 +139,27 @@ namespace ClaudeAccountSync
         {
             CheckTask(task);
             Check(profile);
-            string exe = App.FindExe(App.Instances());
-            Binding binding = EnsureWindow(profile, exe);
+            Binding binding = RequireWindow(profile);
             binding.LocalId = task.LocalId;
-            App.ForwardCallback(profile, exe, "claude://code/continue?session=" + Uri.EscapeDataString(task.LocalId) + "&source=desktop_action", "claude");
-            WaitForSelection(profile, binding, task, 10000);
+            // Navigate the existing window only. A deep link starts an executable and could
+            // recreate the source profile if its window closes while the relay is being prepared.
+            var nodes = Capture(binding);
+            bool uniqueTitle = HasUniqueTitle(profile, task);
+            try { Select(nodes, task, uniqueTitle); }
+            catch (IOException)
+            {
+                var choices = nodes.Where(n => n.Enabled && InSidebar(n.Parent) && n.Type == ControlType.Hyperlink &&
+                    UrlIdentifiesSession(n.Url, task.LocalId)).ToList();
+                if (choices.Count == 0 && uniqueTitle)
+                    choices = nodes.Where(n => n.Enabled && (n.Type == ControlType.Button || n.Type == ControlType.Hyperlink) &&
+                        UnderTaskList(n.Parent) && string.Equals(n.Name, task.Title, StringComparison.Ordinal)).ToList();
+                if (choices.Count != 1)
+                    throw new IOException("请在原账号已打开的窗口里选中要接力的任务，然后重试。");
+                VerifyOwner(profile, binding);
+                Invoke(choices[0], "打开任务");
+                WaitForSelection(profile, binding, task, 10000);
+            }
+            VerifyOwner(profile, binding);
             opened[profile.Id] = binding;
         }
 
@@ -200,8 +205,7 @@ namespace ClaudeAccountSync
                 Uri.EscapeDataString(Path.GetFullPath(cwd)) + "&source=desktop_action";
             if (!App.ValidCallback(link, "claude")) throw new IOException("接力链接过长或无效，未打开目标任务。");
             Check(profile);
-            string exe = App.FindExe(App.Instances());
-            Binding binding = EnsureWindow(profile, exe);
+            Binding binding = RequireWindow(profile);
             VerifyOwner(profile, binding);
             Selection before = ComposerSelection(Capture(binding), false);
             if (before != null && ComposerValue(before.Composer).Length != 0)
@@ -209,7 +213,8 @@ namespace ClaudeAccountSync
             // The normal new-task route receives the continuation and workspace. Dispatch exactly
             // once: opening/prefilling a route is NOT proof it started. The coordinator must observe
             // its unique marker in a target-account transcript before reporting success or retrying.
-            App.ForwardCallback(profile, exe, link, "claude");
+            VerifyOwner(profile, binding);
+            App.ForwardCallback(profile, binding.Exe, link, "claude");
             var wait = Stopwatch.StartNew();
             while (wait.ElapsedMilliseconds < 6000)
             {
@@ -250,13 +255,18 @@ namespace ClaudeAccountSync
             // No UI acknowledgement is a pending outcome, not a successful start. Never re-dispatch.
         }
 
+        bool HasUniqueTitle(Profile profile, RelayTask task)
+        {
+            if (string.IsNullOrWhiteSpace(task.Title)) return false;
+            var matches = RelayState.Discover(engine, profile).Where(t => string.Equals(t.Title, task.Title, StringComparison.Ordinal)).ToList();
+            return matches.Count == 1 && string.Equals(matches[0].LocalId, task.LocalId, StringComparison.Ordinal);
+        }
+
         Selection WaitForSelection(Profile profile, Binding binding, RelayTask task, int timeoutMs)
         {
             var wait = Stopwatch.StartNew();
             string last = "尚未显示指定任务";
-            var sameTitle = string.IsNullOrWhiteSpace(task.Title) ? new List<RelayTask>() :
-                RelayState.Discover(engine, profile).Where(t => string.Equals(t.Title, task.Title, StringComparison.Ordinal)).ToList();
-            bool uniqueTitle = sameTitle.Count == 1 && string.Equals(sameTitle[0].LocalId, task.LocalId, StringComparison.Ordinal);
+            bool uniqueTitle = HasUniqueTitle(profile, task);
             do
             {
                 VerifyOwner(profile, binding);
@@ -304,6 +314,19 @@ namespace ClaudeAccountSync
             return false;
         }
 
+        static bool InSidebar(Node node)
+        {
+            for (Node p = node; p != null; p = p.Parent)
+                if (p.Navigation || p.Type == ControlType.Tree) return true;
+            return false;
+        }
+
+        static bool UnderTaskList(Node node)
+        {
+            for (Node p = node; p != null; p = p.Parent) if (p.TaskList) return true;
+            return false;
+        }
+
         static List<Node> Capture(Binding binding)
         {
             var root = AutomationElement.FromHandle(binding.Window);
@@ -344,8 +367,13 @@ namespace ClaudeAccountSync
                 foreach (AutomationElement nav in navigation)
                     if (Automation.Compare(node.Element, nav)) { node.Navigation = true; break; }
                 // Do not retrieve text from transcript paragraphs or messages.
-                if (node.Type == ControlType.Button || node.Type == ControlType.Edit || IsHeading(node)) node.Name = current.Name;
-                if (node.Type == ControlType.Document)
+                bool sidebar = InSidebar(node.Parent);
+                if (sidebar && (node.Type == ControlType.List || node.Type == ControlType.Tree || node.Type == ControlType.Group))
+                    node.TaskList = Regex.IsMatch(current.Name ?? "", @"\A(?:Tasks|Sessions|Recent tasks|Recent sessions|Code sessions|任务|会话|最近的任务|最近的会话|Code 任务)\z",
+                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+                if (node.Type == ControlType.Button || node.Type == ControlType.Edit || IsHeading(node) ||
+                    (node.Type == ControlType.Hyperlink && sidebar)) node.Name = current.Name;
+                if (node.Type == ControlType.Document || (node.Type == ControlType.Hyperlink && sidebar))
                 {
                     node.Url = Property(node.Element, ValuePattern.ValueProperty);
                 }

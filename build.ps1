@@ -14,14 +14,14 @@ try {
     foreach ($art in @('OfficeRoom.png', 'OfficeDeskLive.png', 'OfficeDeskDusty.png')) {
         $refs += "/resource:$art,$art"
     }
-    $sources = @('AssemblyInfo.cs', 'ClaudeAccountSync.cs', 'Panel.cs', 'Pet.cs', 'PetInteraction.cs', 'WorkbenchChrome.cs', 'PetGallery.cs', 'OfficeHistory.cs', 'OfficeMap.cs', 'Relay.cs', 'RelayState.cs', 'RelayUi.cs', 'Knowledge.cs', 'LiveKnowledge.cs', 'CodeKnowledgeHook.cs', 'IdleActivity.cs', 'EmailPrivacy.cs', 'Usage.cs', 'UsageHistoryReader.cs', 'UsageUi.cs', 'UsageDesktopReader.cs', 'UsageMonitor.cs', 'TokenStatistics.cs', 'TokenStatisticsUi.cs', 'TokenHeatmapUi.cs')
+    $sources = @('AssemblyInfo.cs', 'ClaudeAccountSync.cs', 'Panel.cs', 'Pet.cs', 'PetInteraction.cs', 'WorkbenchChrome.cs', 'PetGallery.cs', 'OfficeHistory.cs', 'OfficeMap.cs', 'Relay.cs', 'RelayState.cs', 'RelayUi.cs', 'Knowledge.cs', 'LiveKnowledge.cs', 'CodeKnowledgeHook.cs', 'IdleActivity.cs', 'EmailPrivacy.cs', 'Usage.cs', 'UsageHistoryReader.cs', 'UsageUi.cs', 'UsageDesktopReader.cs', 'UsageMonitor.cs', 'ClaudeHttpCache.cs', 'ClaudeZstd.cs', 'ClaudeCachedUsage.cs', 'TokenStatistics.cs', 'TokenComparisons.cs', 'TokenStatisticsUi.cs', 'TokenHeatmapUi.cs', 'NetworkGuard.cs', 'NetworkGuardUi.cs')
     # Release builds never generate PDBs or embed a debug path. This legacy compiler
     # includes a PE build timestamp, so repeated compilations need not have equal hashes.
     $options = @('/nologo', '/platform:x64', '/optimize+', '/debug-', '/utf8output')
     & $compiler @options /target:winexe "/out:$OutputName" /win32icon:icon.ico @refs @sources
     if ($LASTEXITCODE -ne 0) { throw 'Application compilation failed' }
     if ($Test) {
-        & $compiler @options /target:exe /main:ClaudeAccountSync.RegressionTests /out:RegressionTests.exe @refs @sources RegressionTests.cs RelayStateTests.cs RelayTests.cs KnowledgeTests.cs LiveKnowledgeTests.cs CodeKnowledgeHookTests.cs EmailPrivacyTests.cs UsageTests.cs UsageHistoryReaderTests.cs UsageDesktopReaderTests.cs UsageMonitorTests.cs PetInteractionTests.cs TokenStatisticsTests.cs OfficeTests.cs
+        & $compiler @options /target:exe /main:ClaudeAccountSync.RegressionTests /out:RegressionTests.exe @refs @sources RegressionTests.cs RelayStateTests.cs RelayTests.cs KnowledgeTests.cs LiveKnowledgeTests.cs CodeKnowledgeHookTests.cs EmailPrivacyTests.cs UsageTests.cs UsageHistoryReaderTests.cs UsageDesktopReaderTests.cs UsageMonitorTests.cs ClaudeHttpCacheTests.cs ClaudeCachedUsageTests.cs PetInteractionTests.cs TokenStatisticsTests.cs OfficeTests.cs NetworkGuardTests.cs
         if ($LASTEXITCODE -ne 0) { throw 'Test compilation failed' }
         & .\RegressionTests.exe
         if ($LASTEXITCODE -ne 0) { throw 'Regression checks failed' }

@@ -37,6 +37,10 @@ auto-relay.txt
 pet-home.txt
 callback-target.json
 callback-route.txt
+network-guard-config.json
+network-guard-state.json
+network-guard-hosts.state
+network-guard-hosts.applied
 *.jsonl
 *.log
 *.tmp

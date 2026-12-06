@@ -90,25 +90,33 @@ namespace ClaudeAccountSync
             if (value != null && !string.Equals(value.AccountId, account, StringComparison.OrdinalIgnoreCase)) value = null;
             if (value == null) value = UsageStore.Read(engine, profile);
             UsageHistoryResult history = UsageHistoryReader.Read(engine, profile);
-            if (value != null && value.Source == UsageSource.DesktopUi &&
-                string.Equals(value.AccountId, engine.ActiveAccount(profile), StringComparison.OrdinalIgnoreCase))
-                return new UsageHistoryResult { Snapshot = PreferNewest(value, history.Snapshot), Message = last != null && last.Snapshot != null ? last.Message :
-                    "保留最近采样；打开 Claude 的用量详情可自动更新（本地记录较新时按其原采样时间显示）" };
-            history.Message = (last == null ? "打开 Claude 的用量详情可自动读取" : last.Message) +
-                "。" + history.Message;
-            return history;
+            UsageSnapshot cached = account == null ? null : ClaudeCachedUsage.Read(engine, profile);
+            UsageSnapshot combined = PreferNewest(cached, history.Snapshot);
+            if (value != null && value.Source == UsageSource.DesktopUi) combined = PreferNewest(value, combined);
+            if (combined != null && (!string.Equals(account, combined.AccountId, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(account, engine.ActiveAccount(profile), StringComparison.OrdinalIgnoreCase)))
+                return new UsageHistoryResult { Message = "账号正在变更，等待重新读取额度" };
+            string message = last == null ? "打开此账号的 Claude 用量详情可更新页面读数" : last.Message;
+            if (cached != null) message += "。已核对该账号的 Claude 额度缓存，缓存读数保留原更新时间";
+            else if (value == null && !string.IsNullOrEmpty(history.Message)) message += "。" + history.Message;
+            return new UsageHistoryResult { Snapshot = combined, Message = message };
         }
 
         internal static UsageSnapshot PreferNewest(UsageSnapshot page, UsageSnapshot history)
         {
+            if (page == null) return history;
             if (history == null || page.ProfileId != history.ProfileId || !string.Equals(page.AccountId, history.AccountId, StringComparison.OrdinalIgnoreCase)) return page;
             var result = new UsageSnapshot { ProfileId = page.ProfileId, AccountId = page.AccountId, Source = page.Source, ObservedAt = page.ObservedAt };
             foreach (var key in page.Windows.Select(w => w.Key).Union(history.Windows.Select(w => w.Key)))
             {
                 var p = page.Find(key); var h = history.Find(key);
-                bool useHistory = h != null && (p == null || UsageDisplay.WindowObservedAt(history, h) > UsageDisplay.WindowObservedAt(page, p));
+                DateTimeOffset pageAt = UsageDisplay.WindowObservedAt(page, p), historyAt = UsageDisplay.WindowObservedAt(history, h);
+                bool useHistory = h != null && (p == null || historyAt > pageAt ||
+                    (historyAt == pageAt && UsageDisplay.WindowSource(page, p) == UsageSource.DesktopHistory &&
+                    UsageDisplay.WindowSource(history, h) != UsageSource.DesktopHistory));
                 var source = useHistory ? history : page; var window = useHistory ? h : p;
-                result.Windows.Add(Copy(window, UsageDisplay.WindowObservedAt(source, window), UsageDisplay.WindowSource(source, window)));
+                var other = useHistory ? p : h;
+                result.Windows.Add(WithReset(window, source, other, useHistory ? page : history));
             }
             var sources = result.Windows.Select(w => w.Source.Value).Distinct().ToArray();
             if (sources.Length == 1) result.Source = sources[0];
@@ -119,27 +127,46 @@ namespace ClaudeAccountSync
         internal static UsageSnapshot Merge(UsageSnapshot previous, UsageSnapshot incoming)
         {
             if (incoming == null) return previous;
-            bool sameAccount = previous != null && previous.ProfileId == incoming.ProfileId &&
-                string.Equals(previous.AccountId, incoming.AccountId, StringComparison.OrdinalIgnoreCase) && previous.Source == UsageSource.DesktopUi;
-            var merged = new UsageSnapshot { ProfileId = incoming.ProfileId, AccountId = incoming.AccountId,
-                Source = incoming.Source, ObservedAt = incoming.ObservedAt };
-            foreach (var window in incoming.Windows)
-            {
-                // This timestamp records an actual accessibility observation, not a server fetch.
-                // Only windows present in this capture receive the new observation time.
-                merged.Windows.Add(Copy(window, UsageDisplay.WindowObservedAt(incoming, window), UsageDisplay.WindowSource(incoming, window)));
-            }
-            // A compact Code footer may provide only one limit. Keep the other observation's
-            // original date/source rather than silently refreshing it or replacing it with 0%.
-            if (sameAccount)
-                foreach (var old in previous.Windows.Where(w => merged.Find(w.Key) == null))
-                    merged.Windows.Add(Copy(old, UsageDisplay.WindowObservedAt(previous, old), UsageDisplay.WindowSource(previous, old)));
-            merged.ObservedAt = merged.Windows.Count == 0 ? incoming.ObservedAt : merged.Windows.Max(w => w.ObservedAt.Value);
-            return merged;
+            return PreferNewest(incoming, previous != null && previous.Source == UsageSource.DesktopUi ? previous : null);
         }
 
-        static UsageWindow Copy(UsageWindow w, DateTimeOffset observed, UsageSource source)
-        { return new UsageWindow { Key = w.Key, Label = w.Label, UsedPercent = w.UsedPercent,
-            ResetsAt = w.ResetsAt, ResetText = w.ResetText, ObservedAt = observed, Source = source }; }
+        static UsageWindow WithReset(UsageWindow chosen, UsageSnapshot snapshot, UsageWindow other, UsageSnapshot otherSnapshot)
+        {
+            DateTimeOffset observed = UsageDisplay.WindowObservedAt(snapshot, chosen);
+            var result = new UsageWindow { Key = chosen.Key, Label = chosen.Label, UsedPercent = chosen.UsedPercent,
+                ResetsAt = chosen.ResetsAt, ResetText = chosen.ResetText, ResetObservedAt = chosen.ResetObservedAt,
+                ObservedAt = observed, Source = UsageDisplay.WindowSource(snapshot, chosen) };
+            if (other == null) return result;
+            DateTimeOffset previousAt = UsageDisplay.WindowObservedAt(otherSnapshot, other);
+            if (chosen.UsedPercent < other.UsedPercent && chosen.ResetObservedAt.HasValue &&
+                chosen.ResetObservedAt.Value < previousAt && previousAt <= observed)
+            {
+                // A delayed middle sample can reveal a rollover after the carried reset was seen.
+                result.ResetsAt = null; result.ResetText = null; result.ResetObservedAt = null;
+            }
+            if ((!other.ResetsAt.HasValue && string.IsNullOrEmpty(other.ResetText)) ||
+                !chosen.UsedPercent.HasValue || !other.UsedPercent.HasValue || chosen.UsedPercent < other.UsedPercent) return result;
+            if (UsageParser.FirstMessageReset(other.ResetText) && (chosen.UsedPercent != 0 || other.UsedPercent != 0)) return result;
+            DateTimeOffset resetAtObservation = other.ResetObservedAt ?? previousAt;
+            if ((chosen.ResetsAt.HasValue || !string.IsNullOrEmpty(chosen.ResetText)) &&
+                (chosen.ResetObservedAt ?? observed) >= resetAtObservation) return result;
+            // A percentage-only observation does not refresh the age of an earlier reset.
+            // Raw text can only be a historical hint; its original capture time travels with it.
+            if (previousAt > observed || resetAtObservation > observed ||
+                (previousAt == observed && chosen.UsedPercent != other.UsedPercent)) return result;
+            if (other.ResetsAt.HasValue)
+            {
+                if (other.ResetsAt.Value <= observed) return result;
+            }
+            else
+            {
+                TimeSpan period = chosen.Key == "five_hour" ? TimeSpan.FromHours(5) : TimeSpan.FromDays(7);
+                if (observed - resetAtObservation >= period) return result;
+            }
+            result.ResetsAt = other.ResetsAt;
+            result.ResetText = other.ResetText;
+            result.ResetObservedAt = resetAtObservation;
+            return result;
+        }
     }
 }

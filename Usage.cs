@@ -10,13 +10,15 @@ using System.Web.Script.Serialization;
 
 namespace ClaudeAccountSync
 {
-    enum UsageSource { Unknown, ClaudeApi, CodeStatusline, DesktopUi, DesktopHistory }
+    enum UsageSource { Unknown, ClaudeApi, CodeStatusline, DesktopUi, DesktopHistory, DesktopCachedApi }
 
     sealed class UsageWindow
     {
         public string Key, Label, ResetText;
         public double? UsedPercent;
         public DateTimeOffset? ResetsAt;
+        // The reset wording can come from an earlier page read than the current percentage.
+        public DateTimeOffset? ResetObservedAt;
         // A partial live read may refresh one limit while another remains an older observation.
         public DateTimeOffset? ObservedAt;
         public UsageSource? Source;
@@ -40,6 +42,13 @@ namespace ClaudeAccountSync
         internal const int MaximumJsonLength = 128 * 1024;
         static readonly Regex WindowKey = new Regex(@"\A(?:five_hour|seven_day(?:_[a-z0-9_]{1,40})?)\z");
         static readonly Regex ZonedIso = new Regex(@"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})\z", RegexOptions.IgnoreCase);
+        static readonly Regex FirstMessage = new Regex(
+            @"\A(?:Starts? (?:with your first message|when you send your first message|after (?:you send )?your first message)|" +
+            @"(?:从(?:[您你]?发送)?(?:第一条|首条)消息(?:时|起)?|在?[您你]?发送(?:第一条|首条)消息后|首次发送消息后)开始(?:计算|计时)?|" +
+            @"(?:從(?:[您你]?傳送)?第一(?:則|條)訊息(?:時|起)?|在?[您你]?傳送第一(?:則|條)訊息後)開始(?:計算|計時)?)[。.!！]?\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        internal static bool FirstMessageReset(string text)
+        { return !string.IsNullOrWhiteSpace(text) && text.Length <= 120 && FirstMessage.IsMatch(text.Trim()); }
         static readonly DateTimeOffset Epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
         internal static JavaScriptSerializer Json() { return new JavaScriptSerializer { MaxJsonLength = MaximumJsonLength, RecursionLimit = 20 }; }
@@ -72,9 +81,9 @@ namespace ClaudeAccountSync
         {
             string text = value as string;
             if (string.IsNullOrWhiteSpace(text)) return null;
-            text = text.Trim();
-            if (text.Length > 120 || text.IndexOf('@') >= 0 || text.Any(c => char.IsControl(c) || char.GetUnicodeCategory(c) == UnicodeCategory.Format)) return null;
-            if (text == "从您发送第一条消息时开始计算") return text;
+            text = text.Replace('\u00a0', ' ').Replace('\u202f', ' ').Replace("\u200e", "").Replace("\u200f", "").Trim();
+            if (text.Length > 120 || text.IndexOf('@') >= 0 || text.Contains("://") || text.Any(c => char.IsControl(c) || char.GetUnicodeCategory(c) == UnicodeCategory.Format)) return null;
+            if (FirstMessageReset(text)) return text;
             if (text.IndexOf("reset", StringComparison.OrdinalIgnoreCase) < 0 && !text.Contains("重置") && !text.Contains("重設") && !text.Contains("重设")) return null;
             return text;
         }
@@ -118,8 +127,15 @@ namespace ClaudeAccountSync
                     if (!(sourceValue is int) || !Enum.IsDefined(typeof(UsageSource), (int)sourceValue) || (int)sourceValue == 0) throw new FormatException("额度窗口来源无效。");
                     windowSource = (UsageSource)(int)sourceValue;
                 }
+                DateTimeOffset? deadline = Timestamp(Get(data, "resets_at"));
+                string phrase = ResetPhrase(Get(data, "reset_text"));
+                if (FirstMessageReset(phrase) && used != 0) phrase = null;
+                object storedResetTime = Get(data, "reset_observed_at");
+                DateTimeOffset? resetTime = Timestamp(storedResetTime);
+                if (storedResetTime != null && (!resetTime.HasValue || resetTime.Value > (windowTime ?? snapshot.ObservedAt).AddSeconds(5)))
+                    throw new FormatException("额度重置说明的观测时间无效。");
                 snapshot.Windows.Add(new UsageWindow { Key = key, Label = Label(key), UsedPercent = used,
-                    ResetsAt = Timestamp(Get(data, "resets_at")), ResetText = ResetPhrase(Get(data, "reset_text")), ObservedAt = windowTime, Source = windowSource });
+                    ResetsAt = deadline, ResetText = phrase, ResetObservedAt = resetTime, ObservedAt = windowTime, Source = windowSource });
             }
             return snapshot;
         }
@@ -154,12 +170,24 @@ namespace ClaudeAccountSync
         { double? used = CurrentUsedPercent(snapshot, window, now); return used.HasValue ? 100 - used.Value : (double?)null; }
         public static bool IsLimitReached(UsageSnapshot snapshot, UsageWindow window, DateTimeOffset now)
         { double? remaining = RemainingPercent(snapshot, window, now); return remaining.HasValue && remaining.Value == 0; }
-        public static string ResetDescription(UsageWindow window, DateTimeOffset now)
+        public static string ResetDescription(UsageWindow window, DateTimeOffset now, UsageSnapshot snapshot = null)
         {
             if (window == null) return "重置未知";
-            if (window.ResetsAt.HasValue) return window.ResetsAt.Value <= now ? "已到重置时间 · 待核验" :
-                window.ResetsAt.Value.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture) + " 重置";
-            return UsageParser.ResetPhrase(window.ResetText) ?? "重置未知";
+            if (window.ResetsAt.HasValue)
+            {
+                var reset = window.ResetsAt.Value.ToLocalTime();
+                return reset <= now ? "已到重置时间 · 待核验" :
+                    reset.ToString(reset.Second == 0 ? "MM-dd HH:mm" : "MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " 重置";
+            }
+            string text = UsageParser.ResetPhrase(window.ResetText);
+            if (text == null) return WindowSource(snapshot, window) == UsageSource.DesktopHistory ? "历史记录未提供重置时间" : "重置未知";
+            DateTimeOffset? observed = window.ObservedAt ?? (snapshot == null ? (DateTimeOffset?)null : snapshot.ObservedAt);
+            DateTimeOffset? readAt = window.ResetObservedAt ?? observed;
+            TimeSpan horizon = window.Key == "five_hour" ? TimeSpan.FromHours(5) : TimeSpan.FromDays(7);
+            if (readAt.HasValue && now - readAt.Value >= horizon) return "上次重置信息已过期 · 待刷新";
+            bool earlier = readAt.HasValue && ((observed.HasValue && readAt.Value < observed.Value) ||
+                now - readAt.Value > TimeSpan.FromSeconds(FreshForSeconds));
+            return earlier ? "上次显示 · " + text : text;
         }
 
         public static string MeterLine(UsageSnapshot snapshot, string key, DateTimeOffset now)
@@ -173,20 +201,34 @@ namespace ClaudeAccountSync
             string amount = window.UsedPercent.HasValue ? (used.HasValue ? "已用 " : "上次已用 ") +
                 window.UsedPercent.Value.ToString("0.#", CultureInfo.InvariantCulture) + "%" : "未知";
             if (used.HasValue) amount += " · 剩余 " + (100 - used.Value).ToString("0.#", CultureInfo.InvariantCulture) + "%";
-            string reset = ResetDescription(window, now);
+            string reset = ResetDescription(window, now, snapshot);
             return label + " · " + amount + " · " + reset;
         }
         public static string Freshness(UsageSnapshot snapshot, DateTimeOffset now)
         {
             if (snapshot == null) return "尚未读取额度";
             string source = snapshot.Source == UsageSource.DesktopHistory ? "Claude 本地记录" :
+                snapshot.Source == UsageSource.DesktopCachedApi ? "Claude 额度缓存" :
                 snapshot.Source == UsageSource.CodeStatusline ? "Code 状态栏" : snapshot.Source == UsageSource.DesktopUi ? "Claude 用量页面" : "Claude 用量接口";
             if (snapshot.Windows.Select(w => WindowSource(snapshot, w)).Distinct().Count() > 1) source = "Claude 页面 / 本地记录";
             DateTimeOffset oldest = snapshot.Windows.Count == 0 ? snapshot.ObservedAt : snapshot.Windows.Min(w => WindowObservedAt(snapshot, w));
             if (snapshot.ObservedAt > now.AddSeconds(5) || snapshot.Windows.Any(w => WindowObservedAt(snapshot, w) > now.AddSeconds(5))) return source + " · 时间异常，等待刷新";
+            if (snapshot.FiveHour != null && snapshot.Weekly != null &&
+                WindowSource(snapshot, snapshot.FiveHour) != WindowSource(snapshot, snapshot.Weekly))
+                return ReadingTime(snapshot, snapshot.FiveHour, now) + " · " + ReadingTime(snapshot, snapshot.Weekly, now);
             string when = oldest.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
             bool resetPassed = snapshot.Windows.Any(w => w.ResetsAt.HasValue && w.ResetsAt.Value <= now);
             return source + " · " + when + (IsFresh(snapshot, now) && snapshot.Windows.All(w => IsWindowFresh(snapshot, w, now)) && !resetPassed ? " 读取" : " · 待刷新");
+        }
+
+        static string ReadingTime(UsageSnapshot snapshot, UsageWindow window, DateTimeOffset now)
+        {
+            var readAt = WindowObservedAt(snapshot, window).ToLocalTime();
+            string format = readAt.Date == now.ToLocalTime().Date ? "HH:mm" : "MM-dd HH:mm";
+            var source = WindowSource(snapshot, window);
+            string state = source == UsageSource.DesktopHistory ? "历史" : source == UsageSource.DesktopCachedApi ? "缓存" : "读取";
+            if (!IsWindowFresh(snapshot, window, now) || (window.ResetsAt.HasValue && window.ResetsAt.Value <= now)) state += "，待刷新";
+            return window.Label + " " + readAt.ToString(format, CultureInfo.InvariantCulture) + " " + state;
         }
     }
 
@@ -221,7 +263,8 @@ namespace ClaudeAccountSync
             foreach (UsageWindow w in snapshot.Windows)
                 windows.Add(w.Key, new Dictionary<string, object> { { "utilization", w.UsedPercent },
                     { "resets_at", w.ResetsAt.HasValue ? w.ResetsAt.Value.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) : null },
-                    { "reset_text", w.ResetText }, { "observed_at", w.ObservedAt.HasValue ? w.ObservedAt.Value.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) : null },
+                    { "reset_text", w.ResetText }, { "reset_observed_at", w.ResetObservedAt.HasValue ? w.ResetObservedAt.Value.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) : null },
+                    { "observed_at", w.ObservedAt.HasValue ? w.ObservedAt.Value.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) : null },
                     { "source", w.Source.HasValue ? (int?)w.Source.Value : null } });
             return UsageParser.Json().Serialize(new Dictionary<string, object> {
                 { "version", 1 }, { "profile", snapshot.ProfileId }, { "account", snapshot.AccountId }, { "source", (int)snapshot.Source },

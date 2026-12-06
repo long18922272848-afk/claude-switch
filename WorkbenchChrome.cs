@@ -257,28 +257,43 @@ namespace ClaudeAccountSync
             if (Width < Theme.S(32) || Height < Theme.S(32)) return;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             RectangleF bounds = new RectangleF(.5f, .5f, Width - 1.5f, Height - 1.5f);
-            using (var shape = Theme.Round(bounds, Math.Min(Theme.S(10), Height / 3f)))
+            bool alarm = State == PetState.Alarm;
+            float radius = Math.Min(Theme.S(10), Height / 3f);
+            Color bgFill = alarm ? GuardVisuals.DangerSoft : Theme.Mix(Theme.Surface, Theme.AccentSoft, .24f);
+            Color borderColor = alarm ? Theme.Mix(Theme.Line, GuardVisuals.DangerInk, 0.55f) : Theme.Line;
+            using (var shape = Theme.Round(bounds, radius))
             {
-                using (var brush = new SolidBrush(Theme.Mix(Theme.Surface, Theme.AccentSoft, .24f)))
+                using (var brush = new SolidBrush(bgFill))
                     g.FillPath(brush, shape);
-                using (var pen = new Pen(Theme.Line)) g.DrawPath(pen, shape);
+                using (var pen = new Pen(borderColor, alarm ? 1.25f : 1f)) g.DrawPath(pen, shape);
             }
+            if (alarm)
+                GuardVisuals.DrawShimmerStrip(g, bounds, radius, GuardVisuals.DangerInk, frame * 0.04f, true);
             bool labels = Width >= Theme.S(620);
             bool dots = Width >= Theme.S(340);
             int stagesWidth = labels ? Theme.S(248) : dots ? Theme.S(104) : 0;
             int left = Theme.S(16), right = Theme.S(16);
             int textWidth = Math.Max(0, Width - left - right - stagesWidth - (stagesWidth > 0 ? Theme.S(18) : 0));
             TextRenderer.DrawText(g, Heading, titleFont,
-                new Rectangle(left, Theme.S(13), textWidth, Theme.S(24)), Theme.Ink,
+                new Rectangle(left, Theme.S(13), textWidth, Theme.S(24)), alarm ? GuardVisuals.DangerInk : Theme.Ink,
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
             TextRenderer.DrawText(g, Detail, smallFont,
-                new Rectangle(left, Theme.S(41), textWidth, Theme.S(19)), Theme.Muted,
+                new Rectangle(left, Theme.S(41), textWidth, Theme.S(19)), alarm ? Theme.Ink : Theme.Muted,
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
             if (stagesWidth == 0) return;
             int sx = Width - right - stagesWidth;
             int selected = Selected;
             if (selected < 0)
             {
+                if (alarm)
+                {
+                    float flash = (float)(0.5 + 0.5 * Math.Sin(frame * 0.28));
+                    Color statusInk = GuardVisuals.DangerInk;
+                    Color chipBg = Theme.Mix(Theme.Surface, statusInk, Theme.Dark ? 0.26f : 0.14f);
+                    int chipW = Math.Min(stagesWidth, GuardVisuals.MeasureChipWidth(g, "警报锁死", smallFont, true));
+                    GuardVisuals.DrawStatusChip(g, Width - right - chipW, Theme.S(24), Theme.S(24), "警报锁死", smallFont, statusInk, chipBg, true, flash);
+                    return;
+                }
                 string status = State == PetState.Resting ? "休息中" : State == PetState.Waiting ? "等待确认" : "需留意";
                 Color ink = State == PetState.Error ? Theme.Accent : Theme.Muted;
                 TextRenderer.DrawText(g, status, smallFont,
@@ -338,6 +353,8 @@ namespace ClaudeAccountSync
         public string IconKey { get { return iconKey; } set { iconKey = value ?? string.Empty; Invalidate(); } }
         public string Glyph { get { return IconKey; } set { IconKey = value; } }
         public string CountText { get { return countText; } set { countText = value ?? string.Empty; Invalidate(); } }
+        public bool AlertBadge { get { return alertBadge; } set { if (alertBadge == value) return; alertBadge = value; Invalidate(); } }
+        bool alertBadge;
         // Marks an entry that opens a folder or file outside the panel instead of a view inside it.
         public bool External { get { return external; } set { external = value; if (value) AccessibleDescription = "在资源管理器中打开"; Invalidate(); } }
         bool external;
@@ -414,6 +431,19 @@ namespace ClaudeAccountSync
                     g.DrawRectangle(pen, 6.75f, 5, 2.5f, 9);
                     g.DrawRectangle(pen, 11.5f, 1, 2.5f, 13);
                 }
+                else if (key == "shield" || key == "guard")
+                {
+                    g.DrawPolygon(pen, new[]
+                    {
+                        new PointF(8, 1.5f),
+                        new PointF(14, 3.8f),
+                        new PointF(13.2f, 9.6f),
+                        new PointF(8, 14.5f),
+                        new PointF(2.8f, 9.6f),
+                        new PointF(2, 3.8f)
+                    });
+                    g.DrawLines(pen, new[] { new PointF(5.4f, 8.2f), new PointF(7.3f, 10.2f), new PointF(10.8f, 6.2f) });
+                }
                 else if (key == "pet")
                 {
                     g.SmoothingMode = SmoothingMode.None;
@@ -487,9 +517,13 @@ namespace ClaudeAccountSync
             {
                 int badgeHeight = Theme.S(18);
                 var badge = new Rectangle(Width - inset - countWidth + Theme.S(2), (Height - badgeHeight) / 2, countWidth, badgeHeight);
+                Color badgeBg = alertBadge
+                    ? (Theme.Dark ? Color.FromArgb(255, 196, 72, 54) : Color.FromArgb(255, 192, 56, 38))
+                    : Theme.Mix(fill, Theme.Muted, Theme.Dark ? .24f : .14f);
+                Color badgeFg = alertBadge ? Color.White : (Enabled ? Theme.Ink : Theme.Muted);
                 using (var shape = Theme.Round(badge, badgeHeight / 2f))
-                using (var brush = new SolidBrush(Theme.Mix(fill, Theme.Muted, Theme.Dark ? .24f : .14f))) g.FillPath(brush, shape);
-                TextRenderer.DrawText(g, countText, countFont, badge, Enabled ? Theme.Ink : Theme.Muted,
+                using (var brush = new SolidBrush(badgeBg)) g.FillPath(brush, shape);
+                TextRenderer.DrawText(g, countText, countFont, badge, badgeFg,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
             }
             if (markWidth > 0)

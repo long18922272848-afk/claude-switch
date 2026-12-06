@@ -10,6 +10,16 @@ An independent Windows workbench for switching Claude Desktop accounts. Each acc
 
 *图中的昵称和日期均为虚构示例。 All nicknames and dates in this preview are fictional.*
 
+## v1.2.0 · 检查站、缓存额度与趣味对照 / Checkpoint & Cached Usage
+
+左栏新增「**检查站**（Network Guard）」，可绑定你自己的 Clash Verge Rev 或任意 Mihomo / Clash 节点，监控代理稳定性并在异常时自动拦截 Claude / Anthropic 流量。同时增强了额度读取（支持只读解析桌面端缓存及繁体中文界面）、18 种 Token 趣味参照，以及登录回调与命令行安全确认。
+
+Added the **检查站 (Network Checkpoint)** tab for Clash Verge Rev and Mihomo / Clash users. Bind your own proxy group, node and exit IP (single-group or optional two-stage gate), and automatically block Claude / Anthropic traffic on node drift, exit IP change, rule violations, or proxy outages. Also added read-only desktop HTTP cache usage/email verification, Traditional Chinese UI quota support, 18 rotating token comparisons, and stricter login-callback / CLI confirmation gates.
+
+- **适配任意节点，默认零打扰**：首次运行检查站处于「待绑定节点」只读状态，不弹窗、不锁死。点击「配置节点与规则」自动拉取你本机 Clash 的全部代理组与节点（支持命名管道及 `http://127.0.0.1:<port>` 本地控制接口），或点击「标定当前节点」一键绑定当前节点与出口 IP 后再开启实时自动熔断。
+- **单组与双组门控皆支持**：既支持直接监控你现有的代理选择组（锁死时切 `REJECT` 并实时切断活跃连接），也支持可选的独立门控组（如 `ClaudeGuard → 你的手动组 / REJECT`）。
+- **防自启巡检**：定时只读检查 `CoworkVMService`、MSIX `ClaudeStartup` 与启动项，支持按需一键禁用，避免代理未就绪时后台自动拉起。
+
 ## v1.1.0 · 小克的办公室 / Desk history
 
 作者的 Claude 账号被封禁了，于是给小克加了一间能留下旧工位的办公室。打开「小克的日常 → 办公室」，每添加一个账号就会多一张亮着灯的桌子。从工作台移除账号后，桌子会搬到角落，变灰、积尘。点桌子可查看昵称、起止日期和累计天数。
@@ -31,7 +41,7 @@ Days run from the date added through today or the removal date, inclusive. An un
 程序未进行代码签名，Windows 可能显示发布者未知。可使用发布页的 `SHA256SUMS.txt` 核对下载文件：
 
 ```powershell
-Get-FileHash .\claude-switch-v1.1.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\claude-switch-v1.2.0-windows-x64.zip -Algorithm SHA256
 ```
 
 目前的验证覆盖构建环境中的 Windows、自动回归和隔离界面检查，并不代表已在每一种 Windows 版本或 Claude 桌面版本上完成实测。Claude 的界面或本地文件格式变化可能影响兼容性。
@@ -42,10 +52,11 @@ Get-FileHash .\claude-switch-v1.1.0-windows-x64.zip -Algorithm SHA256
 | --- | --- |
 | 多账号工作台 | 在官方 Claude 窗口分别登录，按独立目录识别和切换；同一账号重复登录会提示。 |
 | 本地会话同步 | 将已有 Code 会话的本地索引同步到目标账号；不迁移正在运行的进程。 |
-| 额度卡片 | 读取已核验的 Claude 用量控件，显示五小时／每周额度和采样时间；历史记录有独立标识。 |
+| 额度卡片 | 读取已核验的 Claude 用量控件（简中／繁中／英文）与本地缓存响应，显示五小时／每周额度和采样时间；历史与缓存有独立标识。 |
 | Token 统计 | 合并本机各账号可见的 Code 记录，按响应去重，分别统计输入、输出、缓存读取和缓存写入。 |
 | 热图交互 | 支持近 30 天、近 6 个月和全部时间；悬停或键盘导航显示每天的日期与 Token 数。 |
-| 作品对照 | 将所选范围的输入与输出换算为《小王子》的约略倍数，不包含缓存。 |
+| 趣味参照 | 内置 18 种趣味参照（书籍、诗词、日常与星空图等），将所选时段总 Token（含缓存）随机轮换换算，悬停可看假设与算式。 |
+| 网络检查站 | 适配 Clash Verge Rev 管道及本地 Mihomo 控制接口，支持单组／双组节点与出口 IP 锁定、异常自动熔断断连及防自启巡检。 |
 | 记忆与 Skills | 收集本地资料并保留项目作用域；可单独启用 Code hooks，在会话开始或新消息时读取最新入口。 |
 | 可选任务接力 | 切换账号时核验并暂停选定 Code 任务，保存快照，再在目标账号创建续接会话。 |
 | 小克与主题 | 像素角色、工位与休息间互动，支持浅色／深色主题、托盘和开机自启设置。 |
@@ -74,9 +85,9 @@ Token 热图来自本机可读取的 Claude Code 日志及已经保存的用量�
 
 总 Token = 输入 + 输出 + 缓存读取 + 缓存写入。每日按本机时区划分。它不等同于订阅额度百分比或费用，也不能补齐其他设备、普通网页聊天或已经删除且从未读取的记录。灰色格子表示没有已记录用量。
 
-《小王子》对照使用固定展示标尺：`（输入 + 输出）÷ 22,000`。每本约 22,000 Token 是直观估算，不是官方精确换算；译本、语言和分词方式都会影响结果。悬停对照文字可查看说明。
+「Token 总数」下方内置 18 种趣味参照（《小王子》、《静夜思》、《千字文》、明信片、稿纸、4K 星空图、沿赤道行走等），每次打开、点击侧栏「Token 统计」、切换时段或手动刷新都会洗牌轮换下一条，按所选时段的**总 Token（含缓存）**换算。悬停在参照文字上可查看本条假设与算式；所有换算均为直观趣味估算，不是官方精确标尺。
 
-额度卡片与 Token 热图使用不同来源。打开对应账号的 Claude 设置用量页，或展开 Code 用量详情，可让只读页面采样获得更多信息。无法读取或过期的数据会显示状态，不把历史额度当作当前剩余额度。
+额度卡片与 Token 热图使用不同来源。打开对应账号的 Claude 设置用量页，或展开 Code 用量详情，可让只读页面采样获得更多信息；即使账号窗口关闭，也可只读核验该账号桌面端 `Cache\Cache_Data` 中的已知额度缓存（保留原 HTTP 时间戳，支持 gzip / Brotli / Windows 自带 Zstd）。无法读取或过期的数据会显示状态，不把历史额度当作当前剩余额度。
 
 ### 本地记忆与 Skills
 
@@ -109,10 +120,11 @@ Token 热图来自本机可读取的 Claude Code 日志及已经保存的用量�
 ```powershell
 .\claude-switch.exe --usage
 .\claude-switch.exe --token-stats
+.\claude-switch.exe --network-guard-status --probe
 .\claude-switch.exe --sync --dry-run
 ```
 
-`--usage` 查看已保存的额度信息；`--token-stats` 读取本地日志、更新本地统计账本并输出 JSON；`--sync --dry-run` 检查计划中的会话同步，不提交会话索引变更。
+`--usage` 查看已保存的额度信息；`--token-stats` 读取本地日志、更新本地统计账本并输出 JSON；`--network-guard-status`（可加 `--probe` 探测出口 IP）输出检查站配置（自动脱敏 API Secret）与状态 JSON；`--sync --dry-run` 检查计划中的会话同步，不提交会话索引变更。命令行 `--open` 与 `--switch` 需要在交互终端中输入确认词才会执行，防止非预期脚本拉起或关闭账号窗口。
 
 诊断输出可能包含本机路径或账号标识，公开分享前应检查。高级使用可通过 `--state-dir` 指定状态目录，或通过 `--claude-dir` 指定 Claude Code 配置目录。不要将这些目录指向源码仓库或准备上传的文件夹。
 

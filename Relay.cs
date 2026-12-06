@@ -167,11 +167,14 @@ namespace ClaudeAccountSync
                 // Check that the knowledge can be saved before asking the source task to stop.
                 KnowledgePackage preflight = captureKnowledge(task);
                 if (!preflight.Complete) throw new InvalidOperationException("记忆或 Skills 未能完整保存，原任务尚未暂停。请在“记忆与 Skills”里查看详情。");
-                desktop.Open(source, task);
                 RelayRuntime initial = inspect(source, task);
                 if (!initial.Known) throw new InvalidOperationException("无法验证原任务的进程和运行状态：" + initial.Reason);
                 progress("relay-pausing");
-                if (!initial.Idle) desktop.Interrupt(source, task);
+                if (!initial.Idle)
+                {
+                    desktop.Open(source, task);
+                    desktop.Interrupt(source, task);
+                }
                 string stable = null; int stableReads = 0; RelayRuntime last = initial;
                 for (int i = 0; i < IdleAttempts; i++)
                 {

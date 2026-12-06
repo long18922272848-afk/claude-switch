@@ -135,14 +135,21 @@ namespace ClaudeAccountSync
             byte[] original = File.ReadAllBytes(f.Task.TranscriptPath), metadata = File.ReadAllBytes(f.Task.RegistryPath);
             result = f.Run();
             Check(f.Ui.Interrupts == 0 && original.SequenceEqual(File.ReadAllBytes(f.Task.TranscriptPath)) && metadata.SequenceEqual(File.ReadAllBytes(f.Task.RegistryPath)), "idle task original files remain byte-for-byte unchanged", ref count);
+            Check(f.Ui.Opens == 0, "idle source runs the checkpoint without opening or focusing its window", ref count);
             string frozen = File.ReadAllText(result.Receipt.Snapshot);
             File.AppendAllText(f.Task.TranscriptPath, Transcript("later source change"));
             Check(File.ReadAllText(result.Receipt.Snapshot) == frozen && RelayCoordinator.Hash(frozen) == result.Receipt.SourceHash, "snapshot remains frozen after later source edits", ref count);
 
             f = new Fixture(temporaryRoot, "unknown");
             f.Runtime = new RelayRuntime { Known = false, Reason = "unsupported fixture" };
-            Check(Fails(() => f.Run()) && f.Ui.Starts == 0 && f.Ui.Interrupts == 0 && f.Activations == 0, "unknown source state blocks actions", ref count);
+            Check(Fails(() => f.Run()) && f.Ui.Opens == 0 && f.Ui.Starts == 0 && f.Ui.Interrupts == 0 && f.Activations == 0, "unknown source state blocks all desktop actions", ref count);
             Check(f.Receipt().State == "blocked", "unknown source persists blocked receipt", ref count);
+
+            f = new Fixture(temporaryRoot, "closed-busy-source");
+            f.Runtime = new RelayRuntime { Known = true, Idle = false, Reason = "fixture busy" };
+            f.Ui.OnOpen = () => { throw new InvalidOperationException("fixture source window already closed"); };
+            Check(Fails(() => f.Run()) && f.Ui.Interrupts == 0 && f.Activations == 0 && f.Ui.Starts == 0,
+                "closed source window stops the relay before pause or target launch", ref count);
 
             f = new Fixture(temporaryRoot, "background");
             f.Runtime = new RelayRuntime { Known = true, Idle = true, BackgroundUncertain = true, Reason = "fixture child still active" };

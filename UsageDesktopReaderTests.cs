@@ -109,11 +109,11 @@ namespace ClaudeAccountSync
                 "not-started explanation survives the cache parser");
             notStarted.Five.Percent = 1;
             value = notStarted.Read().Snapshot;
-            Check(value != null && value.FiveHour == null && value.Weekly.UsedPercent == 43,
-                "nonzero session cannot use not-started explanation; verified weekly footer remains available");
+            Check(value.FiveHour.UsedPercent == 1 && value.FiveHour.ResetText == null && value.Weekly.UsedPercent == 43,
+                "nonzero session drops its contradictory first-message caption only");
             notStarted.Five.Percent = 0;
             startNote.Name = "其他未经核验的开始说明";
-            Check(notStarted.Read().Snapshot.FiveHour == null && UsageParser.ResetPhrase(startNote.Name) == null,
+            Check(notStarted.Read().Snapshot.FiveHour.ResetText == null && UsageParser.ResetPhrase(startNote.Name) == null,
                 "arbitrary start explanation cannot replace a reset");
             popup.Doc.Url = "https://claude.ai/chat/example";
             Check(popup.Read().Snapshot == null, "chat content cannot imitate native quota UI");
@@ -135,21 +135,132 @@ namespace ClaudeAccountSync
             Check(settings.Read().Snapshot == null, "embedded settings requires settings dialog");
             settings.Section.Name = "设置";
             settings.Week.Name = "Unrelated meter";
-            Check(settings.Read().Snapshot == null, "unrelated meter cannot supply weekly quota");
+            Check(settings.Read().Snapshot.Weekly == null && settings.Read().Snapshot.FiveHour.UsedPercent == 100, "unrelated meter cannot supply weekly quota");
             settings.Week.Name = "本周";
             var clone = settings.Add(settings.Section, ControlType.ProgressBar, "本周"); clone.Meter = true; clone.Percent = 99;
-            Check(settings.Read().Snapshot == null, "duplicate named meters refused");
+            Check(settings.Read().Snapshot.Weekly == null && settings.Read().Snapshot.FiveHour.UsedPercent == 100, "duplicate named meters refused");
             settings.Nodes.Remove(clone);
             settings.Week.Percent = 101;
-            Check(settings.Read().Snapshot == null, "invalid range refused");
+            Check(settings.Read().Snapshot.Weekly == null && settings.Read().Snapshot.FiveHour.UsedPercent == 100, "invalid range refused");
             settings.Week.Percent = 22;
             settings.Nodes.RemoveAll(n => n.Name == "星期日10:00 重置");
-            Check(settings.Read().Snapshot == null, "missing weekly reset does not reuse session reset");
+            value = settings.Read().Snapshot;
+            Check(value.FiveHour.ResetText == "周一00:30 重置" && value.Weekly.UsedPercent == 22 && value.Weekly.ResetText == null, "missing weekly reset does not reuse session reset");
             var direct = new Fixture(true); direct.Doc.Url = "https://claude.ai/settings/usage";
             Check(direct.Read().Snapshot != null, "exact standalone settings URL accepted");
             Check(!UsageDesktopReader.SettingsUrl("https://claude.ai/chat/example#settings/usage") && !UsageDesktopReader.SettingsUrl("https://claude.ai/epitaxy#settings/usage-extra"), "fragment settings match is exact and Code scoped");
             Check(!UsageDesktopReader.CodeUrl("http://claude.ai/epitaxy") && !UsageDesktopReader.CodeUrl("https://claude.ai:444/epitaxy"), "unsafe origin or port refused");
+            NewAccountCaptions();
+            TraditionalChineseControls();
             return passed;
+        }
+
+        static void TraditionalChineseControls()
+        {
+            var f = new Fixture(false);
+            f.Nodes.Single(n => n.Type == ControlType.Edit).Name = "提示詞";
+            f.Button.Name = "使用量：5 小時限制的 32% 於 下午8:30 重設";
+            var live = UsageDesktopReader.Parse(f.Nodes, "p", "a", At, null).Snapshot;
+            Check(live != null && live.FiveHour.UsedPercent == 32 && live.FiveHour.ResetText == "於 下午8:30 重設" && live.Weekly == null,
+                "observed Traditional Chinese Code footer and composer publish only their own limit");
+            f.Button.Name = "\u200e使用量：每週 · 所有模型：51% 於 星期五\u202f下午8:30 重設";
+            live = UsageDesktopReader.Parse(f.Nodes, "p", "a", At, null).Snapshot;
+            Check(live != null && live.Weekly.UsedPercent == 51 && live.Weekly.ResetText == "於 星期五 下午8:30 重設" && live.FiveHour == null,
+                "Traditional Chinese weekly footer keeps its own clock across localized direction and space marks");
+            f.Button.Name = "使用量：每週 · Opus：51% 於 星期五 下午8:30 重設";
+            Check(UsageDesktopReader.Parse(f.Nodes, "p", "a", At, null).Snapshot == null,
+                "Traditional Chinese model-only footer does not stand for the all-model limit");
+            f.Button.Name = "查看使用量限制"; f.Section.Name = "使用量限制"; f.Section.Type = ControlType.Group;
+            f.Nodes.Single(n => n.Heading).Name = "使用量";
+            f.Nodes.First(n => n.Name == "5 小时限额").Name = f.Five.Name = "5 小時限制";
+            f.Nodes.First(n => n.Name == "每周 · 所有模型").Name = f.Week.Name = "每週 · 所有模型";
+            f.Nodes.First(n => n.Name == "周一00:30 重置").Name = "於 下午8:30 重設";
+            f.Nodes.First(n => n.Name == "星期日10:00 重置").Name = "於 週日 上午10:00 重設";
+            live = f.Read().Snapshot;
+            Check(live != null && live.FiveHour.ResetText == "於 下午8:30 重設" && live.Weekly.ResetText == "於 週日 上午10:00 重設",
+                "Traditional Chinese native usage popup reads both labeled rows independently");
+            f.Doc.Url = "https://claude.ai/epitaxy#settings/usage";
+            f.Section.Name = "設定"; f.Nodes.Single(n => n.Heading).Name = "方案使用量限制";
+            f.Nodes.First(n => n.Name == "每週 · 所有模型").Name = f.Week.Name = "本週";
+            live = f.Read().Snapshot;
+            Check(live != null && live.FiveHour.ResetText == "於 下午8:30 重設" && live.Weekly.UsedPercent == 22,
+                "Traditional Chinese embedded settings dialog and heading are recognized");
+            f.Section.Name = "其他"; Check(f.Read().Snapshot == null, "unrelated Traditional Chinese dialog stays ineligible");
+        }
+
+        static void NewAccountCaptions()
+        {
+            var f = new Fixture(true);
+            f.Doc.Url = "https://claude.ai/settings/usage";
+            f.Nodes.RemoveAll(n => n.Heading || n.Type == ControlType.Edit || n.Type == ControlType.Button);
+            f.Nodes.First(n => n.Name == "当前会话").Name = f.Five.Name = "Current session";
+            f.Nodes.First(n => n.Name == "本周").Name = f.Week.Name = "All models";
+            var first = f.Nodes.First(n => n.Name == "周一00:30 重置");
+            var weekly = f.Nodes.First(n => n.Name == "星期日10:00 重置");
+            first.Name = weekly.Name = "Starts with your first message";
+            f.Five.Percent = f.Week.Percent = 0;
+            f.Nodes.RemoveAll(n => n.Name != null && n.Name.StartsWith("已使用"));
+            f.Section = f.Doc;
+            var sample = f.Read().Snapshot;
+            Check(sample.FiveHour.ResetText == first.Name && sample.Weekly.ResetText == weekly.Name &&
+                !sample.FiveHour.ResetsAt.HasValue && !sample.Weekly.ResetsAt.HasValue, "standalone settings exposes fresh account before first message without composer or heading");
+            f.Nodes.Remove(first);
+            f.Nodes.Insert(f.Nodes.IndexOf(f.Five) + 1, first);
+            first.Name = "Resets at";
+            var clock = f.Add(first.Parent, ControlType.Text, "4:30 PM");
+            f.Nodes.Remove(clock);
+            f.Nodes.Insert(f.Nodes.IndexOf(first) + 1, clock);
+            sample = f.Read().Snapshot;
+            Check(sample.FiveHour.ResetText == "Resets at 4:30 PM" && sample.Weekly.ResetText == weekly.Name, "post-meter split caption remains in its row");
+            first.Name = "Resets tomorrow"; clock.Name = "\u200e at 4:30\u00a0PM";
+            Check(f.Read().Snapshot.FiveHour.ResetText == "Resets tomorrow at 4:30 PM", "a complete first fragment keeps its additional time fragment");
+            first.Name = "将于"; clock.Name = "\u200e13:45\u00a0重置。";
+            Check(f.Read().Snapshot.FiveHour.ResetText == "将于 13:45 重置。", "official Chinese split clock handles direction marks and nonbreaking spaces");
+            first.Name = "將於"; clock.Name = "\u200e13:45\u202f重置。";
+            Check(f.Read().Snapshot.FiveHour.ResetText == "將於 13:45 重置。", "traditional Chinese separated hour survives formatting");
+            first.Name = "\u200e2小时\u00a015分钟"; clock.Name = "后重置";
+            Check(f.Read().Snapshot.FiveHour.ResetText == "2小时 15分钟 后重置", "relative Chinese reset after split time-only node retains both units");
+            f.Nodes.Remove(first);
+            f.Nodes.Remove(clock);
+            f.Nodes.RemoveAll(n => n.Type == ControlType.Text && n.Name == "Current session");
+            var row = f.Add(f.Section, ControlType.Group, null);
+            f.Five.Parent = row;
+            clock.Parent = row; clock.Name = "10:00 重置"; f.Nodes.Add(clock);
+            Check(f.Read().Snapshot.FiveHour.ResetText == clock.Name, "meter label alone and dedicated row supplies adjacent caption");
+            clock.Name = "https://example.test/reset/23";
+            Check(f.Read().Snapshot.FiveHour.ResetText == null, "URL cannot be stored as reset wording");
+            clock.Name = "额度重置失败 错误 401";
+            Check(f.Read().Snapshot.FiveHour.ResetText == null, "unrelated numeric message is not a reset time");
+            f.Five.Description = "Resets tomorrow at 8:15 PM";
+            Check(f.Read().Snapshot.FiveHour.ResetText == f.Five.Description, "direct accessible description works independently of sibling labels");
+
+            var popup = new Fixture(false);
+            popup.Nodes.RemoveAll(n => n.Heading || n.Type == ControlType.Hyperlink || n.Name == "周一00:30 重置");
+            popup.Section.Type = ControlType.Group; popup.Section.Name = "Usage limits";
+            popup.Button.Name = "Usage: 100% of 5-hour limit, Resets at 4:30 PM";
+            popup.Nodes.First(n => n.Name == "每周 · 所有模型").Name = popup.Week.Name = "Weekly";
+            var read = popup.Read().Snapshot;
+            Check(read.FiveHour.ResetText == "Resets at 4:30 PM" && read.Weekly.ResetText == "星期日10:00 重置", "native footer fills only its same-percent popup meter");
+            popup.Button.Name = "Usage: 42% of 5-hour limit, Resets at 4:30 PM";
+            Check(popup.Read().Snapshot.FiveHour.ResetText == null, "disagreeing footer cannot supply a popup reset");
+            popup.Button.Name = "View usage limits";
+            read = popup.Read().Snapshot;
+            Check(read.FiveHour.UsedPercent == 100 && read.Weekly.UsedPercent == 22, "native group and neutral footer identify compact quota popup");
+            popup.Button.Name = "Usage: Weekly limit · All models: 0%, Starts with your first message";
+            read = UsageDesktopReader.Parse(popup.Nodes, "p", "a", At, null).Snapshot;
+            Check(read.Weekly.UsedPercent == 0 && read.Weekly.ResetText == "Starts with your first message", "English all-model weekly footer recognizes fresh-account caption");
+            popup.Button.Name = "Usage: 0% of 5-hour limit";
+            read = UsageDesktopReader.Parse(popup.Nodes, "p", "a", At, null).Snapshot;
+            Check(read.FiveHour.UsedPercent == 0 && read.FiveHour.ResetText == null && read.Weekly == null, "footer may report percentage without any reset date");
+            var a = new UsageWindow { Key = "five_hour", UsedPercent = 22 };
+            var b = new UsageWindow { Key = "five_hour", UsedPercent = 22, ResetText = "16:30 重置" };
+            var w = new UsageWindow { Key = "seven_day", UsedPercent = 56, ResetText = "周日22:00 重置" };
+            var merged = UsageDesktopReader.MergeVisible(new[] { a, b, w });
+            Check(merged.Count == 2 && merged.Single(x => x.Key == a.Key).ResetText == b.ResetText && a.ResetText == null, "two windows of same verified profile contribute matching independent observations");
+            a.ResetText = "17:30 重置";
+            Check(UsageDesktopReader.MergeVisible(new[] { a, b, w }).Single(x => x.Key == a.Key).ResetText == null, "ambiguous same-percent reset stays unknown");
+            a.UsedPercent = 21;
+            Check(UsageDesktopReader.MergeVisible(new[] { a, b, w }).Single().Key == w.Key, "conflicting windows cannot override independently verified weekly limit");
         }
     }
 }
