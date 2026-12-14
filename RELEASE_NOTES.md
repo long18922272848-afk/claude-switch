@@ -1,5 +1,32 @@
 # Release notes
 
+## v1.3.0 · 检查站稳定自动解锁与技能链接兼容 / Checkpoint Auto-Unlock & Skill Links
+
+### 中文
+
+- **检查站稳定自动解锁（方案 A）**：
+  - 检查站页面与「配置节点与规则」弹窗新增「自动解锁」独立开关（默认开启，旧版配置文件自动兼容 `AutoUnlockEnabled = true`、`AutoUnlockStableCount = 3`、`AutoUnlockProbeIntervalSeconds = 5`）。
+  - 自动触发锁死后，检查站绝不私自修改你的代理选择组；仅在 Clash 核心可达、端口与 `rule` 模式合规、**已切回固定锁定节点**且无未拦截违规连接时，每 5 秒探测一次出口 IP，连续 3 次实测出口 IP 严格一致即自动解除 `hosts` 黑洞与门控 `REJECT` 恢复放行，并自动关闭红灯告警弹窗、推送托盘恢复通知。
+  - 手动暂停锁死（`MANUAL_LOCK`）与外部手动切换 `REJECT`（`EXTERNAL_REJECT`）永不自动解锁；单组 `REJECT` 模式下不会擅自切回代理组，需手动核验解锁（配置双组门控即可无人值守自动解锁）。
+  - 锁死卡片、托盘菜单与置顶告警弹窗实时展示稳定核验进度（弹窗去重排并稳定高度，宽/中/窄屏 96/144 DPI 防重叠）。
+- **并发与安全边界加固**：
+  - 引入外部控制平面互斥锁 `mutationGate` 与状态代次校验，串行化所有门控/断连/`hosts` 写操作；自动解锁与手动解锁提交前均重读最新 Clash 快照与端口归属，消除探测窗口内的 TOCTOU 风险；`hosts` 解锁失败直接中止，门控恢复失败自动回滚 `hosts` 黑洞。
+  - 命令行 `--network-guard-status` 升级为严格只读审计（`InspectStatus`），绝不覆写常驻面板状态文件或触发意外锁死/解锁。
+- **技能目录链接安全跳过**：
+  - 本地记忆与 Skills 同步时，自动识别并跳过 `skills/` 顶层的符号链接/目录联接（不读取外部目标文件），并在摘要、索引、弹窗与 `--knowledge` 输出中明确列出跳过项；嵌套技能目录链接与记忆链接仍严格阻断发布，设置解析异常不再泄露敏感配置内容。
+
+### English
+
+- **Option A Automatic Checkpoint Unlock**:
+  - Added an independent **自动解锁 (Auto-Unlock)** toggle in the Checkpoint header and settings dialog (enabled by default; legacy configs safely default to 3 consecutive matching probes at 5-second intervals).
+  - Never mutates your proxy selector group automatically. After an automatic lockdown, once Clash is reachable, compliant, and **back on your locked node**, the guard probes the exit IP every 5 seconds and unlocks after 3 consecutive verified matches—clearing the hosts blackhole, restoring the gate group, closing the alert dialog, and showing a tray notification.
+  - Manual locks (`MANUAL_LOCK`), external `REJECT` locks (`EXTERNAL_REJECT`), and single-group `REJECT` locks never auto-unlock.
+- **Concurrency, TOCTOU & Read-Only CLI Hardening**:
+  - Serialized all external Clash/hosts mutations under `mutationGate` with versioned state commits, fresh Clash snapshot/port re-checks right before unlock, fail-closed hosts-unlock checks, and automatic hosts-blackhole rollback if gate restoration fails.
+  - `--network-guard-status` now runs a strictly read-only inspection (`InspectStatus`) without mutating state files, Clash groups, or hosts.
+- **Safe Exclusion of External Skill Directory Links**:
+  - Live knowledge sync safely skips top-level directory junctions/symlinks under `skills/` without reading their targets and discloses excluded paths in the index, UI dialog, hook context, and `--knowledge` output, while nested skill links and linked memory folders continue to block publication.
+
 ## v1.2.0 · 检查站、缓存额度与安全加固 / Network Checkpoint, Cached Usage & Hardening
 
 ### 中文

@@ -59,6 +59,10 @@ namespace ClaudeAccountSync
             public List<string> ClosedIds = new List<string>();
             public List<bool> HostsCalls = new List<bool>();
             public bool LastStartupEnforceFlag;
+            public int ProbeCalls;
+            public bool FailNextGateUnlock;
+            public bool FailNextHostsUnlock;
+            public Action OnProbe;
 
             public PortOwnerSnapshot CheckPortOwner(int port) { return port == PortMain.Port ? PortMain : PortOther; }
             public ClashSnapshot ReadClashSnapshot(NetworkGuardConfig config) { return Clash; }
@@ -66,6 +70,12 @@ namespace ClaudeAccountSync
             {
                 error = null;
                 SelectionCalls.Add(groupName + "=" + targetName);
+                if (FailNextGateUnlock && groupName == config.GateGroupName && !string.Equals(targetName, "REJECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    FailNextGateUnlock = false;
+                    error = "mock gate switch failed";
+                    return false;
+                }
                 if (groupName == config.GateGroupName) Clash.GateCurrentTarget = targetName;
                 if (groupName == config.ManualGroupName) Clash.ManualCurrentNode = targetName;
                 return true;
@@ -77,10 +87,20 @@ namespace ClaudeAccountSync
                 Clash.Connections.RemoveAll(c => ClosedIds.Contains(c.Id));
                 return n;
             }
-            public ExitProbeResult ProbeExitIp(int proxyPort, int timeoutMs) { return Probe; }
+            public ExitProbeResult ProbeExitIp(int proxyPort, int timeoutMs)
+            {
+                ProbeCalls++;
+                if (OnProbe != null) OnProbe();
+                return Probe;
+            }
             public HostsSyncResult SyncHostsBlackhole(bool locked, string stateDir)
             {
                 HostsCalls.Add(locked);
+                if (!locked && FailNextHostsUnlock)
+                {
+                    FailNextHostsUnlock = false;
+                    return new HostsSyncResult { Ok = false, AppliedLock = true, Detail = "mock hosts unlock failed" };
+                }
                 return new HostsSyncResult { Ok = true, AppliedLock = locked, Detail = locked ? "LOCKED" : "UNLOCKED" };
             }
             public SystemHardeningSummary ReadSystemHardening(int effectivePort) { return Hardening; }
@@ -356,6 +376,189 @@ namespace ClaudeAccountSync
             Check(!st.StartupGuardRisk && st.CoworkServiceDisabled && st.Events.Any(e => e.Code == "STARTUP_SECURED"),
                 "startup guard clears risk and logs STARTUP_SECURED after CoworkVMService is disabled");
 
+            // 13b. Option A Auto-unlock: consecutive stable probes, flap/IP reset, node wait, manual exclusion, single-group REJECT boundary, rollback, concurrency & read-only InspectStatus
+            var pAuto = new FakePlatform();
+            var svcAuto = new NetworkGuardService(Path.Combine(root, "auto-unlock-stable"), null, pAuto);
+            svcAuto.UpdateConfig(DualGroupConfig());
+            int autoUnlockEvents = 0;
+            svcAuto.AutoUnlocked += _ => autoUnlockEvents++;
+            pAuto.Probe = new ExitProbeResult { Ok = false, Error = "timeout" };
+            svcAuto.Evaluate(true, t0);
+            st = svcAuto.Evaluate(false, t0.AddSeconds(4));
+            Check(st.Locked && st.LockReasonCode == "NETWORK_FLUCTUATION" && st.ConsecutiveRecoverySuccesses == 0,
+                "auto-unlock starts cleanly after fluctuation lockdown");
+
+            pAuto.Probe = new ExitProbeResult { Ok = true, ExitIp = FixtureExitIp, LatencyMs = 45 };
+            pAuto.ProbeCalls = 0;
+            st = svcAuto.Evaluate(false, t0.AddSeconds(9));
+            Check(st.Locked && st.ConsecutiveRecoverySuccesses == 1 && pAuto.ProbeCalls == 1 && !string.IsNullOrEmpty(st.AutoUnlockStatus),
+                "first stable recovery probe increments count to 1/3");
+            st = svcAuto.Evaluate(false, t0.AddSeconds(11));
+            Check(st.Locked && st.ConsecutiveRecoverySuccesses == 1 && pAuto.ProbeCalls == 1,
+                "recovery probe respects 5s interval");
+            st = svcAuto.Evaluate(false, t0.AddSeconds(14));
+            Check(st.Locked && st.ConsecutiveRecoverySuccesses == 2 && pAuto.ProbeCalls == 2,
+                "second consecutive stable probe increments count to 2/3");
+            pAuto.Probe = new ExitProbeResult { Ok = false, Error = "jitter" };
+            st = svcAuto.Evaluate(false, t0.AddSeconds(19));
+            Check(st.Locked && st.ConsecutiveRecoverySuccesses == 0, "mid-recovery timeout resets count to 0");
+            pAuto.Probe = new ExitProbeResult { Ok = true, ExitIp = FixtureExitIp, LatencyMs = 38 };
+            svcAuto.Evaluate(false, t0.AddSeconds(24));
+            pAuto.Probe = new ExitProbeResult { Ok = true, ExitIp = DriftExitIp, LatencyMs = 38 };
+            st = svcAuto.Evaluate(false, t0.AddSeconds(29));
+            Check(st.Locked && st.ConsecutiveRecoverySuccesses == 0, "wrong exit IP during recovery resets count to 0");
+            pAuto.Probe = new ExitProbeResult { Ok = true, ExitIp = FixtureExitIp, LatencyMs = 36 };
+            svcAuto.Evaluate(false, t0.AddSeconds(34));
+            svcAuto.Evaluate(false, t0.AddSeconds(39));
+            st = svcAuto.Evaluate(false, t0.AddSeconds(44));
+            Check(!st.Locked && st.ConsecutiveRecoverySuccesses == 0 && string.IsNullOrEmpty(st.AutoUnlockStatus) &&
+                pAuto.Clash.GateCurrentTarget == FixtureManualGroup && pAuto.HostsCalls.Last() == false &&
+                autoUnlockEvents == 1 && st.Events.Any(e => e.Code == "AUTO_UNLOCKED"),
+                "third consecutive stable probe auto-unlocks gate, clears hosts blackhole, logs AUTO_UNLOCKED and fires event");
+
+            var pNodeWait = new FakePlatform();
+            pNodeWait.Clash.ManualCurrentNode = "Fixture-Other-02";
+            var svcNodeWait = new NetworkGuardService(Path.Combine(root, "auto-unlock-node-wait"), null, pNodeWait);
+            svcNodeWait.UpdateConfig(DualGroupConfig());
+            st = svcNodeWait.Evaluate(false, t0);
+            Check(st.Locked && st.LockReasonCode == "NODE_DRIFT", "node drift triggers lockdown");
+            pNodeWait.ProbeCalls = 0;
+            pNodeWait.SelectionCalls.Clear();
+            svcNodeWait.Evaluate(false, t0.AddSeconds(6));
+            st = svcNodeWait.Evaluate(false, t0.AddSeconds(12));
+            Check(st.Locked && pNodeWait.ProbeCalls == 0 &&
+                !pNodeWait.SelectionCalls.Any(c => c.StartsWith(FixtureManualGroup + "=", StringComparison.Ordinal)) &&
+                !string.IsNullOrEmpty(st.AutoUnlockStatus) && st.AutoUnlockStatus.IndexOf("固定节点", StringComparison.Ordinal) >= 0,
+                "Option A never mutates user proxy group or probes exit IP while away from locked node");
+            pNodeWait.Clash.ManualCurrentNode = FixtureNode;
+            svcNodeWait.Evaluate(false, t0.AddSeconds(18));
+            svcNodeWait.Evaluate(false, t0.AddSeconds(23));
+            st = svcNodeWait.Evaluate(false, t0.AddSeconds(28));
+            Check(!st.Locked && pNodeWait.Clash.GateCurrentTarget == FixtureManualGroup &&
+                !pNodeWait.SelectionCalls.Any(c => c.StartsWith(FixtureManualGroup + "=", StringComparison.Ordinal)),
+                "Option A auto-unlocks after user returns to locked node and passes 3 stable probes");
+
+            // Single-group REJECT mode respects Option A: never mutates ManualGroupName away from REJECT
+            var pSingleRej = new FakePlatform();
+            pSingleRej.Clash.GateGroupPresent = false;
+            pSingleRej.Clash.GateCurrentTarget = null;
+            var svcSingleRej = new NetworkGuardService(Path.Combine(root, "auto-unlock-single-reject"), null, pSingleRej);
+            svcSingleRej.UpdateConfig(SingleGroupConfig());
+            pSingleRej.Probe = new ExitProbeResult { Ok = false, Error = "timeout" };
+            svcSingleRej.Evaluate(true, t0);
+            st = svcSingleRej.Evaluate(false, t0.AddSeconds(4));
+            Check(st.Locked && pSingleRej.Clash.ManualCurrentNode == "REJECT", "single-group lockdown sets proxy group to REJECT");
+            pSingleRej.Probe = new ExitProbeResult { Ok = true, ExitIp = FixtureExitIp, LatencyMs = 30 };
+            pSingleRej.ProbeCalls = 0;
+            pSingleRej.SelectionCalls.Clear();
+            for (int step = 1; step <= 4; step++)
+                st = svcSingleRej.Evaluate(false, t0.AddSeconds(4 + step * 6));
+            Check(st.Locked && pSingleRej.Clash.ManualCurrentNode == "REJECT" && pSingleRej.ProbeCalls == 0 &&
+                !pSingleRej.SelectionCalls.Any(c => c == FixtureManualGroup + "=" + FixtureNode),
+                "single-group REJECT lock stays locked without mutating proxy group under Option A");
+
+            // Manual lock and EXTERNAL_REJECT never auto-unlock
+            var pManual = new FakePlatform();
+            var svcManual = new NetworkGuardService(Path.Combine(root, "auto-unlock-manual"), null, pManual);
+            svcManual.UpdateConfig(DualGroupConfig());
+            svcManual.ManualLock("用户手动暂停");
+            pManual.ProbeCalls = 0;
+            for (int step = 1; step <= 4; step++)
+                st = svcManual.Evaluate(false, t0.AddSeconds(step * 6));
+            Check(st.Locked && st.LockReasonCode == "MANUAL_LOCK" && pManual.ProbeCalls == 0, "MANUAL_LOCK never auto-unlocks");
+
+            var pExtRej = new FakePlatform();
+            pExtRej.Clash.GateCurrentTarget = "REJECT";
+            var svcExtRej = new NetworkGuardService(Path.Combine(root, "auto-unlock-ext-reject"), null, pExtRej);
+            svcExtRej.UpdateConfig(DualGroupConfig());
+            st = svcExtRej.Evaluate(false, t0);
+            Check(st.Locked && st.LockReasonCode == "EXTERNAL_REJECT", "external REJECT triggers EXTERNAL_REJECT");
+            pExtRej.ProbeCalls = 0;
+            for (int step = 1; step <= 4; step++)
+                st = svcExtRej.Evaluate(false, t0.AddSeconds(step * 6));
+            Check(st.Locked && st.LockReasonCode == "EXTERNAL_REJECT" && pExtRej.ProbeCalls == 0, "EXTERNAL_REJECT never auto-unlocks");
+
+            // Legacy config compatibility, lower-bound clamping, toggle, restart reset & rapid forceExitProbe window
+            string legacyDir = Path.Combine(root, "auto-unlock-legacy-cfg");
+            Directory.CreateDirectory(legacyDir);
+            File.WriteAllText(Path.Combine(legacyDir, "network-guard-config.json"),
+                "{\"Enabled\":true,\"ExpectedPort\":7897,\"GateGroupName\":\"ClaudeGuard\",\"ManualGroupName\":\"Proxy\",\"LockedNodeName\":\"Fixture-Static-01\",\"LockedExitIp\":\"198.51.100.10\"}",
+                new UTF8Encoding(false));
+            var svcLegacy = new NetworkGuardService(legacyDir, null, new FakePlatform());
+            NetworkGuardConfig legCfg = svcLegacy.GetConfig();
+            Check(legCfg.AutoUnlockEnabled && legCfg.AutoUnlockStableCount == 3 && legCfg.AutoUnlockProbeIntervalSeconds == 5,
+                "legacy config JSON defaults safely to AutoUnlockEnabled=true, StableCount=3, Interval=5");
+
+            var pToctou = new FakePlatform();
+            var svcToctou = new NetworkGuardService(Path.Combine(root, "auto-unlock-toctou"), null, pToctou);
+            svcToctou.UpdateConfig(DualGroupConfig());
+            pToctou.Probe = new ExitProbeResult { Ok = false, Error = "timeout" };
+            svcToctou.Evaluate(true, t0);
+            svcToctou.Evaluate(false, t0.AddSeconds(4));
+            pToctou.Probe = new ExitProbeResult { Ok = true, ExitIp = FixtureExitIp, LatencyMs = 35 };
+            svcToctou.Evaluate(false, t0.AddSeconds(10));
+            svcToctou.Evaluate(false, t0.AddSeconds(15));
+            bool drifted = false;
+            pToctou.OnProbe = () => { if (!drifted) { drifted = true; pToctou.Clash.ManualCurrentNode = "自动选择"; } };
+            st = svcToctou.Evaluate(false, t0.AddSeconds(20));
+            Check(st.Locked && pToctou.Clash.GateCurrentTarget == "REJECT" && st.ConsecutiveRecoverySuccesses == 0,
+                "3rd recovery probe re-reads Clash snapshot before unlock and aborts on TOCTOU drift");
+
+            // Rollback on gate restore failure & hosts unlock failure + concurrent ManualLock during VerifyAndUnlock
+            var pRollback = new FakePlatform();
+            var svcRollback = new NetworkGuardService(Path.Combine(root, "auto-unlock-rollback"), null, pRollback);
+            svcRollback.UpdateConfig(DualGroupConfig());
+            pRollback.Probe = new ExitProbeResult { Ok = false, Error = "timeout" };
+            svcRollback.Evaluate(true, t0);
+            svcRollback.Evaluate(false, t0.AddSeconds(4));
+            pRollback.Probe = new ExitProbeResult { Ok = true, ExitIp = FixtureExitIp, LatencyMs = 35 };
+            svcRollback.Evaluate(false, t0.AddSeconds(10));
+            svcRollback.Evaluate(false, t0.AddSeconds(15));
+            pRollback.FailNextGateUnlock = true;
+            pRollback.HostsCalls.Clear();
+            st = svcRollback.Evaluate(false, t0.AddSeconds(20));
+            Check(st.Locked && st.HostsBlackholeActive && st.ConsecutiveRecoverySuccesses == 0 &&
+                pRollback.HostsCalls.Count >= 2 && pRollback.HostsCalls[pRollback.HostsCalls.Count - 2] == false && pRollback.HostsCalls.Last() == true,
+                "gate restore failure rolls back hosts blackhole and resets recovery count");
+            svcRollback.Evaluate(false, t0.AddSeconds(26));
+            svcRollback.Evaluate(false, t0.AddSeconds(31));
+            pRollback.FailNextHostsUnlock = true;
+            st = svcRollback.Evaluate(false, t0.AddSeconds(36));
+            Check(st.Locked && st.HostsBlackholeActive && pRollback.Clash.GateCurrentTarget == "REJECT",
+                "hosts unlock failure aborts auto-unlock and keeps gate REJECT");
+
+            var pVerifyRace = new FakePlatform();
+            var svcVerifyRace = new NetworkGuardService(Path.Combine(root, "auto-unlock-verify-race"), null, pVerifyRace);
+            svcVerifyRace.UpdateConfig(DualGroupConfig());
+            svcVerifyRace.ManualLock("初始锁死");
+            bool raceLocked = false;
+            pVerifyRace.OnProbe = () => { if (!raceLocked) { raceLocked = true; svcVerifyRace.ManualLock("探测期再次手动锁死"); } };
+            NetworkGuardActionResult verifyRaceRes = svcVerifyRace.VerifyAndUnlock(false);
+            Check(!verifyRaceRes.Ok && svcVerifyRace.GetState().Locked && pVerifyRace.Clash.GateCurrentTarget == "REJECT",
+                "VerifyAndUnlock aborts commit when concurrent ManualLock occurs during probe");
+
+            // Read-only InspectStatus never mutates state or unlocks even if StableCount=1
+            var pInspect = new FakePlatform();
+            string inspectDir = Path.Combine(root, "auto-unlock-inspect");
+            var svcInspectSeed = new NetworkGuardService(inspectDir, null, pInspect);
+            NetworkGuardConfig cfgOne = DualGroupConfig();
+            cfgOne.AutoUnlockStableCount = 1;
+            cfgOne.AutoUnlockProbeIntervalSeconds = 1;
+            svcInspectSeed.UpdateConfig(cfgOne);
+            pInspect.Probe = new ExitProbeResult { Ok = false, Error = "timeout" };
+            svcInspectSeed.Evaluate(true, t0);
+            svcInspectSeed.Evaluate(false, t0.AddSeconds(4));
+            pInspect.Probe = new ExitProbeResult { Ok = true, ExitIp = FixtureExitIp, LatencyMs = 28 };
+            pInspect.ProbeCalls = 0;
+            pInspect.SelectionCalls.Clear();
+            pInspect.HostsCalls.Clear();
+            var svcInspectCli = new NetworkGuardService(inspectDir, null, pInspect);
+            NetworkGuardState roNoProbe = svcInspectCli.InspectStatus(false);
+            NetworkGuardState roWithProbe = svcInspectCli.InspectStatus(true);
+            Check(roNoProbe.Locked && roWithProbe.Locked && pInspect.ProbeCalls == 1 && roWithProbe.LastObservedExitIp == FixtureExitIp &&
+                pInspect.SelectionCalls.Count == 0 && pInspect.HostsCalls.Count == 0,
+                "InspectStatus is strictly read-only and never unlocks or mutates Clash/hosts");
+
             // 14. UI, Scroll stability, Animation state machine, Settings Dialog, DPI & Alert Dialog checks
             RunUiTests();
 
@@ -555,6 +758,17 @@ namespace ClaudeAccountSync
                         hiddenLockedDrift.Contains(view.Canvas.ManualLockBtn),
                         "locked drift state shows both unlock and restore-node-and-unlock buttons");
 
+                    var autoToggleEvents = new List<bool>();
+                    view.AutoUnlockToggled += on => autoToggleEvents.Add(on);
+                    cfg.AutoUnlockEnabled = false;
+                    view.ApplyState(cfg, SampleGuardState(false, false, false, 4), false);
+                    Check(!view.Canvas.AutoUnlockToggle.Checked && autoToggleEvents.Count == 0,
+                        "ApplyState syncs AutoUnlockToggle without spuriously firing AutoUnlockToggled");
+                    view.Canvas.AutoUnlockToggle.Checked = true;
+                    Check(autoToggleEvents.Count == 1 && autoToggleEvents[0] == true,
+                        "toggling AutoUnlockToggle fires AutoUnlockToggled event");
+                    cfg.AutoUnlockEnabled = true;
+
                     NetworkGuardState stRisk = SampleGuardState(false, false, false, 6);
                     stRisk.StartupGuardRisk = true;
                     stRisk.StartupGuardNeedsElevation = true;
@@ -588,6 +802,8 @@ namespace ClaudeAccountSync
                             NetworkGuardState fullAlertState = SampleGuardState(true, true, true, 14);
                             fullAlertState.StartupGuardRisk = true;
                             fullAlertState.StartupGuardSummary = "检测到自启风险：CoworkVMService=AUTO_START(2)";
+                            fullAlertState.ConsecutiveRecoverySuccesses = 2;
+                            fullAlertState.AutoUnlockStatus = "自动解锁核验中：固定节点已就位，网络稳定确认 2/3（出口 " + FixtureExitIp + " · 42 ms），达标后自动放行。";
                             view.ApplyState(cfg, fullAlertState, false);
                             var hidden = view.Canvas.HiddenChildren();
                             var visibleBtns = view.Canvas.Controls.Cast<Control>().Where(c => !hidden.Contains(c)).ToList();
@@ -596,17 +812,39 @@ namespace ClaudeAccountSync
                             for (int i = 0; i < visibleBtns.Count; i++)
                                 for (int j = i + 1; j < visibleBtns.Count; j++)
                                     if (visibleBtns[i].Bounds.IntersectsWith(visibleBtns[j].Bounds)) noneOverlap = false;
-                            Check(allInside && noneOverlap, "NetworkGuardCanvas buttons fit without overlap (" + theme + " " + dpi + "dpi)");
+                            Check(allInside && noneOverlap && visibleBtns.Contains(view.Canvas.AutoUnlockToggle),
+                                "NetworkGuardCanvas buttons and AutoUnlockToggle fit without overlap (" + theme + " " + dpi + "dpi)");
 
                             Rectangle lane = view.Canvas.CheckpointLaneRect;
                             bool laneInHero = view.Canvas.HeroCardRect.Contains(lane);
-                            Control[] heroBtns = { view.Canvas.UnlockBtn, view.Canvas.RestoreUnlockBtn, view.Canvas.ManualLockBtn, view.Canvas.CheckNowBtn, view.Canvas.ConfigureBtn, view.Canvas.CalibrateBtn };
+                            Control[] heroBtns = { view.Canvas.UnlockBtn, view.Canvas.RestoreUnlockBtn, view.Canvas.ManualLockBtn, view.Canvas.CheckNowBtn, view.Canvas.ConfigureBtn, view.Canvas.CalibrateBtn, view.Canvas.AutoGuardToggle, view.Canvas.AutoUnlockToggle };
                             bool laneBelowBtns = heroBtns.Where(b => !hidden.Contains(b)).All(b => lane.Top >= b.Bottom);
                             Check(laneInHero && laneBelowBtns, "checkpoint patrol lane fits inside hero card below action buttons (" + theme + " " + dpi + "dpi)");
 
                             using (var bmp = new Bitmap(Math.Max(1, view.Canvas.Width), Math.Min(Theme.S(800), Math.Max(1, view.Canvas.Height))))
                                 view.Canvas.DrawToBitmap(bmp, new Rectangle(Point.Empty, bmp.Size));
                             Check(true, "NetworkGuardCanvas paints cleanly (" + theme + " " + dpi + "dpi)");
+                        }
+
+                        foreach (int narrowDp in new[] { 360, 540 })
+                        {
+                            using (var narrowView = new NetworkGuardView { Size = new Size(Theme.S(narrowDp), Theme.S(460)) })
+                            {
+                                narrowView.CreateControl();
+                                NetworkGuardState narrowState = SampleGuardState(true, false, true, 4);
+                                narrowState.ConsecutiveRecoverySuccesses = 2;
+                                narrowState.AutoUnlockStatus = "自动解锁核验中：固定节点已就位，网络稳定确认 2/3（出口 " + FixtureExitIp + " · 42 ms），达标后自动放行。";
+                                narrowView.ApplyState(cfg, narrowState, false);
+                                var nhidden = narrowView.Canvas.HiddenChildren();
+                                var nvisible = narrowView.Canvas.Controls.Cast<Control>().Where(c => !nhidden.Contains(c)).ToList();
+                                bool nInside = nvisible.All(b => narrowView.Canvas.ClientRectangle.Contains(b.Bounds));
+                                bool nNoOverlap = true;
+                                for (int i = 0; i < nvisible.Count; i++)
+                                    for (int j = i + 1; j < nvisible.Count; j++)
+                                        if (nvisible[i].Bounds.IntersectsWith(nvisible[j].Bounds)) nNoOverlap = false;
+                                Check(nInside && nNoOverlap,
+                                    "NetworkGuardCanvas narrow width " + narrowDp + "dp fits toggles and buttons without overlap (" + theme + " " + dpi + "dpi)");
+                            }
                         }
 
                         using (var settingsDlg = new NetworkGuardSettingsDialog(null, cfg))
@@ -622,9 +860,23 @@ namespace ClaudeAccountSync
                             dlg.FormBorderStyle = FormBorderStyle.None;
                             NetworkGuardState alertState = SampleGuardState(true, false, false, 3);
                             alertState.LockReason = "检测到出口 IP 漂移（实测 " + DriftExitIp + "，锁定基准 " + FixtureExitIp + "），已强切门控 REJECT 并切断连接。";
+                            alertState.AutoUnlockStatus = "自动解锁核验中：固定节点已就位，网络稳定确认 1/3（出口 " + FixtureExitIp + " · 42 ms），达标后自动放行。";
                             dlg.UpdateAlert(alertState, cfg);
                             Check(!dlg.IsAnimationRunning, "hidden alert dialog does not start animation timer (" + theme + " " + dpi + "dpi)");
                             Check(dlg.Animator.LockProgress < 1f && dlg.Animator.ImpactRipple > 0f, "alert dialog arms lock-closing entrance animation (" + theme + " " + dpi + "dpi)");
+                            Check(dlg.RecoveryActionText.IndexOf("1/3", StringComparison.Ordinal) >= 0,
+                                "alert dialog reflects live auto-unlock status (" + theme + " " + dpi + "dpi)");
+                            int layoutPasses = dlg.LayoutPassCount;
+                            int stableHeight = dlg.ClientSize.Height;
+                            dlg.UpdateAlert(alertState, cfg);
+                            Check(dlg.LayoutPassCount == layoutPasses,
+                                "identical UpdateAlert skips redundant relayout (" + theme + " " + dpi + "dpi)");
+                            for (int step = 0; step < 30; step++) dlg.Animator.Step(0.04f);
+                            float settledProgress = dlg.Animator.LockProgress;
+                            alertState.AutoUnlockStatus = "自动解锁已关闭";
+                            dlg.UpdateAlert(alertState, cfg);
+                            Check(dlg.Animator.LockProgress == settledProgress && dlg.ClientSize.Height == stableHeight,
+                                "1-line/2-line recovery status switch keeps alert height stable without restarting entrance animation (" + theme + " " + dpi + "dpi)");
                             Check(dlg.ReasonCardBounds.Bottom < dlg.ActionsCardBounds.Top, "alert dialog stacks reason card above actions card (" + theme + " " + dpi + "dpi)");
                             var dlgBtns = dlg.Controls.Cast<Control>().ToList();
                             bool btnsInside = dlgBtns.All(b => dlg.ClientRectangle.Contains(b.Bounds));

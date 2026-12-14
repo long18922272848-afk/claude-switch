@@ -10,6 +10,14 @@ An independent Windows workbench for switching Claude Desktop accounts. Each acc
 
 *图中的昵称和日期均为虚构示例。 All nicknames and dates in this preview are fictional.*
 
+## v1.3.0 · 检查站稳定自动解锁与技能链接安全跳过 / Auto-Unlock & Skill Links
+
+- **检查站稳定自动解锁（方案 A，默认开启，可独立关闭）**：自动触发锁死（网络波动、Clash 离线、节点漂移、出口 IP 变化、规则违规等）后，检查站**不主动修改你的代理选择组**；在确认已切回固定节点且全部本地规则合规后，默认每 5 秒探测出口 IP，连续 3 次测通且出口 IP 一致时自动解除 `hosts` 黑洞与门控 `REJECT` 恢复放行（任一步失败自动回滚并重置计数）。手动暂停锁死（`MANUAL_LOCK`）与外部手动 `REJECT`（`EXTERNAL_REJECT`）永不自动解锁；单组 `REJECT` 模式下不擅自改写代理组。
+- **并发加固与只读诊断**：外部控制平面操作全链路串行化并在解锁前复核最新 Clash 快照（消除 TOCTOU 竞态）；命令行 `--network-guard-status` 改为严格只读审计，绝不干扰常驻面板状态。
+- **技能目录链接安全跳过**：本地知识同步自动识别并跳过 `skills/` 顶层的符号链接/目录联接（不读取外部目标，保留清单披露），嵌套链接与记忆链接仍严格阻止发布。
+
+Added **Option A automatic checkpoint unlock** (on by default, toggleable in the shield panel and settings): after an automatic lockdown, the checkpoint never mutates your proxy selector group; once you are back on the locked node with all local rules compliant, it probes the exit IP every 5 seconds and automatically restores the gate and hosts blackhole after 3 consecutive matching probes (with rollback on failure and TOCTOU re-verification). Manual locks (`MANUAL_LOCK`), external `REJECT` locks (`EXTERNAL_REJECT`), and single-group `REJECT` locks never auto-unlock. Also hardened `--network-guard-status` to be strictly read-only, and added safe exclusion of top-level external skill directory links/junctions during live knowledge sync.
+
 ## v1.2.0 · 检查站、缓存额度与趣味对照 / Checkpoint & Cached Usage
 
 左栏新增「**检查站**（Network Guard）」，可绑定你自己的 Clash Verge Rev 或任意 Mihomo / Clash 节点，监控代理稳定性并在异常时自动拦截 Claude / Anthropic 流量。同时增强了额度读取（支持只读解析桌面端缓存及繁体中文界面）、18 种 Token 趣味参照，以及登录回调与命令行安全确认。
@@ -41,7 +49,7 @@ Days run from the date added through today or the removal date, inclusive. An un
 程序未进行代码签名，Windows 可能显示发布者未知。可使用发布页的 `SHA256SUMS.txt` 核对下载文件：
 
 ```powershell
-Get-FileHash .\claude-switch-v1.2.0-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\claude-switch-v1.3.0-windows-x64.zip -Algorithm SHA256
 ```
 
 目前的验证覆盖构建环境中的 Windows、自动回归和隔离界面检查，并不代表已在每一种 Windows 版本或 Claude 桌面版本上完成实测。Claude 的界面或本地文件格式变化可能影响兼容性。
@@ -56,7 +64,7 @@ Get-FileHash .\claude-switch-v1.2.0-windows-x64.zip -Algorithm SHA256
 | Token 统计 | 合并本机各账号可见的 Code 记录，按响应去重，分别统计输入、输出、缓存读取和缓存写入。 |
 | 热图交互 | 支持近 30 天、近 6 个月和全部时间；悬停或键盘导航显示每天的日期与 Token 数。 |
 | 趣味参照 | 内置 18 种趣味参照（书籍、诗词、日常与星空图等），将所选时段总 Token（含缓存）随机轮换换算，悬停可看假设与算式。 |
-| 网络检查站 | 适配 Clash Verge Rev 管道及本地 Mihomo 控制接口，支持单组／双组节点与出口 IP 锁定、异常自动熔断断连及防自启巡检。 |
+| 网络检查站 | 适配 Clash Verge Rev 管道及本地 Mihomo 控制接口，支持单组／双组节点与出口 IP 锁定、异常自动熔断断连、切回固定节点后连续稳定自动解锁及防自启巡检。 |
 | 记忆与 Skills | 收集本地资料并保留项目作用域；可单独启用 Code hooks，在会话开始或新消息时读取最新入口。 |
 | 可选任务接力 | 切换账号时核验并暂停选定 Code 任务，保存快照，再在目标账号创建续接会话。 |
 | 小克与主题 | 像素角色、工位与休息间互动，支持浅色／深色主题、托盘和开机自启设置。 |
@@ -124,7 +132,7 @@ Token 热图来自本机可读取的 Claude Code 日志及已经保存的用量�
 .\claude-switch.exe --sync --dry-run
 ```
 
-`--usage` 查看已保存的额度信息；`--token-stats` 读取本地日志、更新本地统计账本并输出 JSON；`--network-guard-status`（可加 `--probe` 探测出口 IP）输出检查站配置（自动脱敏 API Secret）与状态 JSON；`--sync --dry-run` 检查计划中的会话同步，不提交会话索引变更。命令行 `--open` 与 `--switch` 需要在交互终端中输入确认词才会执行，防止非预期脚本拉起或关闭账号窗口。
+`--usage` 查看已保存的额度信息；`--token-stats` 读取本地日志、更新本地统计账本并输出 JSON；`--network-guard-status`（可加 `--probe` 探测出口 IP）以严格只读方式输出检查站配置（自动脱敏 API Secret）与状态 JSON，不写入状态文件也不触发锁死/解锁；`--sync --dry-run` 检查计划中的会话同步，不提交会话索引变更。命令行 `--open` 与 `--switch` 需要在交互终端中输入确认词才会执行，防止非预期脚本拉起或关闭账号窗口。
 
 诊断输出可能包含本机路径或账号标识，公开分享前应检查。高级使用可通过 `--state-dir` 指定状态目录，或通过 `--claude-dir` 指定 Claude Code 配置目录。不要将这些目录指向源码仓库或准备上传的文件夹。
 

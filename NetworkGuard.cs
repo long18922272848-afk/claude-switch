@@ -35,6 +35,9 @@ namespace ClaudeAccountSync
         public int ProbeTimeoutMs = 4000;
         public int ProbeIntervalSeconds = 15;
         public int FastRecheckSeconds = 3;
+        public bool AutoUnlockEnabled = true;
+        public int AutoUnlockStableCount = 3;
+        public int AutoUnlockProbeIntervalSeconds = 5;
         public string MihomoSecret = "";
         public List<string> ForbiddenNodes = DefaultForbiddenNodes();
 
@@ -77,6 +80,10 @@ namespace ClaudeAccountSync
             if (ProbeTimeoutMs > 20000) ProbeTimeoutMs = 20000;
             if (ProbeIntervalSeconds < 5) ProbeIntervalSeconds = 5;
             if (FastRecheckSeconds < 2) FastRecheckSeconds = 2;
+            if (AutoUnlockStableCount < 1) AutoUnlockStableCount = 1;
+            if (AutoUnlockStableCount > 10) AutoUnlockStableCount = 10;
+            if (AutoUnlockProbeIntervalSeconds < 1) AutoUnlockProbeIntervalSeconds = 1;
+            if (AutoUnlockProbeIntervalSeconds > 120) AutoUnlockProbeIntervalSeconds = 120;
             if (ForbiddenNodes == null) ForbiddenNodes = DefaultForbiddenNodes();
             else
             {
@@ -116,6 +123,8 @@ namespace ClaudeAccountSync
         public string LockReason;
         public string LockedAtUtc;
         public int ConsecutiveProbeFailures;
+        public int ConsecutiveRecoverySuccesses;
+        public string AutoUnlockStatus;
         public string LastObservedExitIp;
         public int LastLatencyMs = -1;
         public string LastProbeUtc;
@@ -1342,6 +1351,8 @@ namespace ClaudeAccountSync
     {
         const int MaxEvents = 80;
         readonly object gate = new object();
+        readonly object mutationGate = new object();
+        readonly object evalGate = new object();
         readonly string stateDir;
         readonly string configPath;
         readonly string statePath;
@@ -1351,12 +1362,16 @@ namespace ClaudeAccountSync
         NetworkGuardConfig config;
         NetworkGuardState state;
         DateTime lastProbeAttemptUtc = DateTime.MinValue;
+        DateTime lastRecoveryProbeUtc = DateTime.MinValue;
+        DateTime lastRecoverySuccessUtc = DateTime.MinValue;
         DateTime lastStartupAuditUtc = DateTime.MinValue;
+        long stateVersion;
         bool alertPendingForCurrentLock;
         bool startupRiskAlerted;
 
         public event Action<NetworkGuardState> StateChanged;
         public event Action<NetworkGuardState> LockdownTriggered;
+        public event Action<NetworkGuardState> AutoUnlocked;
         public event Action<NetworkGuardState> StartupGuardRiskDetected;
 
         public NetworkGuardService(string stateDir, Action<string> logSink)
@@ -1423,21 +1438,39 @@ namespace ClaudeAccountSync
 
             NetworkGuardState snapshot;
             DateTime utcNow = DateTime.UtcNow;
-            lock (gate)
+            lock (mutationGate)
             {
-                config = next;
-                SaveConfig();
-                string targetDesc = string.IsNullOrWhiteSpace(config.ManualGroupName)
-                    ? "未指定代理组"
-                    : (string.IsNullOrWhiteSpace(config.GateGroupName)
-                        ? config.ManualGroupName
-                        : (config.GateGroupName + " → " + config.ManualGroupName));
-                string nodeDesc = string.IsNullOrWhiteSpace(config.LockedNodeName) ? "未锁定节点" : config.LockedNodeName;
-                string ipDesc = string.IsNullOrWhiteSpace(config.LockedExitIp) ? "未锁定出口 IP" : config.LockedExitIp;
-                AddEvent("info", "CONFIG_UPDATED", "已更新检查站规则：" + targetDesc + " · " + nodeDesc + " · " + ipDesc + "。", utcNow);
-                logSink("NETWORK-GUARD CONFIG_UPDATED group=" + config.ManualGroupName + " gate=" + config.GateGroupName + " enabled=" + config.Enabled);
-                SaveState();
-                snapshot = Clone(state);
+                lock (gate)
+                {
+                    stateVersion++;
+                    config = next;
+                    SaveConfig();
+                    state.ConsecutiveRecoverySuccesses = 0;
+                    lastRecoveryProbeUtc = DateTime.MinValue;
+                    lastRecoverySuccessUtc = DateTime.MinValue;
+                    if (state.Locked)
+                    {
+                        state.AutoUnlockStatus = config.Enabled && config.HasBaseline() && config.AutoUnlockEnabled &&
+                            IsAutoUnlockEligibleReason(state.LockReasonCode)
+                            ? "自动解锁待命：规则已更新，等待下一轮固定节点与网络稳定性核验。"
+                            : BuildInactiveAutoUnlockStatus(config, state.LockReasonCode);
+                    }
+                    else
+                    {
+                        state.AutoUnlockStatus = null;
+                    }
+                    string targetDesc = string.IsNullOrWhiteSpace(config.ManualGroupName)
+                        ? "未指定代理组"
+                        : (string.IsNullOrWhiteSpace(config.GateGroupName)
+                            ? config.ManualGroupName
+                            : (config.GateGroupName + " → " + config.ManualGroupName));
+                    string nodeDesc = string.IsNullOrWhiteSpace(config.LockedNodeName) ? "未锁定节点" : config.LockedNodeName;
+                    string ipDesc = string.IsNullOrWhiteSpace(config.LockedExitIp) ? "未锁定出口 IP" : config.LockedExitIp;
+                    AddEvent("info", "CONFIG_UPDATED", "已更新检查站规则：" + targetDesc + " · " + nodeDesc + " · " + ipDesc + "。", utcNow);
+                    logSink("NETWORK-GUARD CONFIG_UPDATED group=" + config.ManualGroupName + " gate=" + config.GateGroupName + " enabled=" + config.Enabled);
+                    SaveState();
+                    snapshot = Clone(state);
+                }
             }
             RaiseStateChanged(snapshot);
             return new NetworkGuardActionResult { Ok = true, Message = "检查站节点与规则配置已保存。", State = snapshot };
@@ -1446,21 +1479,267 @@ namespace ClaudeAccountSync
         public NetworkGuardActionResult SetEnabled(bool enabled)
         {
             NetworkGuardState snapshot;
-            lock (gate)
+            lock (mutationGate)
             {
-                if (enabled && !config.HasBaseline())
-                    return new NetworkGuardActionResult { Ok = false, Message = "请先通过「配置节点与规则」或「标定当前节点」绑定你的代理组与节点，再开启自动熔断。", State = Clone(state) };
-                if (config.Enabled == enabled)
-                    return new NetworkGuardActionResult { Ok = true, Message = enabled ? "自动熔断已开启。" : "自动熔断已暂停。", State = Clone(state) };
-                config.Enabled = enabled;
-                SaveConfig();
-                AddEvent(enabled ? "info" : "warn", enabled ? "GUARD_ON" : "GUARD_OFF",
-                    enabled ? "已开启网络波动与规则异常自动锁死。" : "已暂停自动熔断监控（现有手动锁定状态不受影响）。", DateTime.UtcNow);
-                SaveState();
-                snapshot = Clone(state);
+                lock (gate)
+                {
+                    if (enabled && !config.HasBaseline())
+                        return new NetworkGuardActionResult { Ok = false, Message = "请先通过「配置节点与规则」或「标定当前节点」绑定你的代理组与节点，再开启自动熔断。", State = Clone(state) };
+                    if (config.Enabled == enabled)
+                        return new NetworkGuardActionResult { Ok = true, Message = enabled ? "自动熔断已开启。" : "自动熔断已暂停。", State = Clone(state) };
+                    config.Enabled = enabled;
+                    stateVersion++;
+                    if (!enabled)
+                    {
+                        state.ConsecutiveRecoverySuccesses = 0;
+                        lastRecoverySuccessUtc = DateTime.MinValue;
+                    }
+                    else
+                    {
+                        lastRecoveryProbeUtc = DateTime.MinValue;
+                    }
+                    if (state.Locked)
+                    {
+                        state.AutoUnlockStatus = enabled && config.HasBaseline() && config.AutoUnlockEnabled &&
+                            IsAutoUnlockEligibleReason(state.LockReasonCode)
+                            ? "自动解锁待命：等待下一轮固定节点与网络稳定性核验。"
+                            : BuildInactiveAutoUnlockStatus(config, state.LockReasonCode);
+                    }
+                    SaveConfig();
+                    AddEvent(enabled ? "info" : "warn", enabled ? "GUARD_ON" : "GUARD_OFF",
+                        enabled ? "已开启网络波动与规则异常自动锁死。" : "已暂停自动熔断监控（现有手动锁定状态不受影响）。", DateTime.UtcNow);
+                    SaveState();
+                    snapshot = Clone(state);
+                }
             }
             RaiseStateChanged(snapshot);
             return new NetworkGuardActionResult { Ok = true, Message = enabled ? "已开启实时自动熔断。" : "已暂停实时自动熔断。", State = snapshot };
+        }
+
+        public NetworkGuardActionResult SetAutoUnlockEnabled(bool enabled)
+        {
+            NetworkGuardState snapshot;
+            lock (mutationGate)
+            {
+                lock (gate)
+                {
+                    if (config.AutoUnlockEnabled == enabled)
+                        return new NetworkGuardActionResult { Ok = true, Message = enabled ? "自动解锁已开启。" : "自动解锁已关闭。", State = Clone(state) };
+                    config.AutoUnlockEnabled = enabled;
+                    stateVersion++;
+                    state.ConsecutiveRecoverySuccesses = 0;
+                    lastRecoveryProbeUtc = DateTime.MinValue;
+                    lastRecoverySuccessUtc = DateTime.MinValue;
+                    if (state.Locked)
+                    {
+                        state.AutoUnlockStatus = enabled && config.Enabled && config.HasBaseline() &&
+                            IsAutoUnlockEligibleReason(state.LockReasonCode)
+                            ? "自动解锁已开启，等待下一轮固定节点与网络稳定性核验。"
+                            : BuildInactiveAutoUnlockStatus(config, state.LockReasonCode);
+                    }
+                    else
+                    {
+                        state.AutoUnlockStatus = null;
+                    }
+                    SaveConfig();
+                    AddEvent("info", enabled ? "AUTO_UNLOCK_ON" : "AUTO_UNLOCK_OFF",
+                        enabled
+                            ? "已开启稳定自动解锁（确认切回固定节点并连续 " + config.AutoUnlockStableCount + " 次测通一致后自动放行）。"
+                            : "已关闭稳定自动解锁（锁死后需人工点击「核验并解锁」恢复）。",
+                        DateTime.UtcNow);
+                    SaveState();
+                    snapshot = Clone(state);
+                }
+            }
+            RaiseStateChanged(snapshot);
+            return new NetworkGuardActionResult { Ok = true, Message = enabled ? "已开启稳定自动解锁。" : "已关闭稳定自动解锁。", State = snapshot };
+        }
+
+        internal static bool IsAutoUnlockEligibleReason(string lockReasonCode)
+        {
+            if (string.Equals(lockReasonCode, "MANUAL_LOCK", StringComparison.OrdinalIgnoreCase)) return false;
+            if (string.Equals(lockReasonCode, "EXTERNAL_REJECT", StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
+        static string BuildInactiveAutoUnlockStatus(NetworkGuardConfig cfg, string lockReasonCode)
+        {
+            if (string.Equals(lockReasonCode, "MANUAL_LOCK", StringComparison.OrdinalIgnoreCase))
+                return "手动锁死不自动解锁，请确认安全后手动点击「核验并解锁」。";
+            if (string.Equals(lockReasonCode, "EXTERNAL_REJECT", StringComparison.OrdinalIgnoreCase))
+                return "外部手动切换 REJECT 触发的锁死不自动解锁，请确认安全后手动点击「核验并解锁」。";
+            if (cfg != null && (!cfg.Enabled || !cfg.HasBaseline()))
+                return "实时自动熔断未启用，当前锁死需手动点击「核验并解锁」。";
+            if (cfg != null && !cfg.AutoUnlockEnabled)
+                return "自动解锁已关闭，请确认恢复后手动点击「核验并解锁」。";
+            return null;
+        }
+
+        static string CheckRecoveryPreconditions(NetworkGuardConfig cfg, ClashSnapshot clash, PortOwnerSnapshot activePortOwner,
+            int effectivePort, bool portMismatch, int violatingConnCount)
+        {
+            if (!clash.Reachable)
+                return "自动解锁待命：等待 Clash / Mihomo 核心恢复连接。";
+            if (effectivePort <= 0 || !activePortOwner.Listening || !IsExpectedProxyProcess(activePortOwner.ProcessName, cfg.ExpectedProcess))
+            {
+                string expectedProcLabel = string.IsNullOrWhiteSpace(cfg.ExpectedProcess) ? "Clash/Mihomo 核心" : cfg.ExpectedProcess;
+                return "自动解锁待命：等待代理端口 " + effectivePort + " 恢复由 " + expectedProcLabel + " 独占监听。";
+            }
+            if (portMismatch)
+                return "自动解锁待命：等待 Clash 混合端口对齐至 " + cfg.ExpectedPort + "（当前为 " + clash.MixedPort + "）。";
+            if (cfg.RequireRuleMode && !string.Equals(clash.Mode, "rule", StringComparison.OrdinalIgnoreCase))
+                return "自动解锁待命：等待 Clash 运行模式切回「规则 (rule)」（当前为 " + (clash.Mode ?? "未知") + "）。";
+
+            bool hasGate = !string.IsNullOrWhiteSpace(cfg.GateGroupName);
+            bool hasManual = !string.IsNullOrWhiteSpace(cfg.ManualGroupName);
+            if (hasGate && !clash.GateGroupPresent)
+                return "自动解锁待命：等待 Clash 门控组「" + cfg.GateGroupName + "」就绪。";
+            if (hasManual && !clash.ManualGroupPresent)
+                return "自动解锁待命：等待代理组「" + cfg.ManualGroupName + "」就绪。";
+
+            if (!hasGate && hasManual && string.Equals(clash.ManualCurrentNode, "REJECT", StringComparison.OrdinalIgnoreCase))
+                return "单组模式已将代理组切至 REJECT，不自动改动代理组；请手动点击「核验并解锁」恢复（配置双组门控后支持无人值守自动解锁）。";
+
+            string targetNodeLabel = string.IsNullOrWhiteSpace(cfg.LockedNodeName) ? "安全固定节点" : ("固定节点「" + cfg.LockedNodeName + "」");
+            if (hasManual && ClaudeTrafficMatcher.IsForbiddenNodeName(clash.ManualCurrentNode, cfg))
+                return "自动解锁待命：等待「" + cfg.ManualGroupName + "」切回" + targetNodeLabel + "（当前在禁止项「" + (clash.ManualCurrentNode ?? "空") + "」）。";
+            if (hasManual && cfg.StrictNodeLock && !string.IsNullOrWhiteSpace(cfg.LockedNodeName) &&
+                !string.Equals(clash.ManualCurrentNode, cfg.LockedNodeName, StringComparison.Ordinal))
+                return "自动解锁待命：等待「" + cfg.ManualGroupName + "」切回" + targetNodeLabel + "（当前为「" + clash.ManualCurrentNode + "」）。";
+            if (violatingConnCount > 0)
+                return "自动解锁待命：正在清理未按锁定规则走的 Claude 活跃连接，清零后开始核验。";
+            return null;
+        }
+
+        void ResolveEffectivePort(NetworkGuardConfig cfg, ClashSnapshot clash,
+            out int effectivePort, out PortOwnerSnapshot activePortOwner, out bool portMismatch)
+        {
+            effectivePort = cfg.ExpectedPort > 0 ? cfg.ExpectedPort : clash.MixedPort;
+            activePortOwner = effectivePort > 0
+                ? platform.CheckPortOwner(effectivePort)
+                : new PortOwnerSnapshot { Port = 0 };
+            portMismatch = false;
+            if (cfg.ExpectedPort > 0 && clash.Reachable && clash.MixedPort > 0 && clash.MixedPort != cfg.ExpectedPort)
+            {
+                portMismatch = true;
+                if (!activePortOwner.Listening)
+                {
+                    PortOwnerSnapshot altOwner = platform.CheckPortOwner(clash.MixedPort);
+                    if (altOwner.Listening)
+                    {
+                        effectivePort = clash.MixedPort;
+                        activePortOwner = altOwner;
+                    }
+                }
+            }
+        }
+
+        bool TryCommitUnlock(NetworkGuardConfig cfg, bool hasGate, bool hasManual, bool requireHostsUnlock,
+            out HostsSyncResult hostsRes, out string error)
+        {
+            error = null;
+            hostsRes = platform.SyncHostsBlackhole(false, stateDir);
+            if (requireHostsUnlock && (hostsRes == null || !hostsRes.Ok))
+            {
+                string detail = hostsRes != null && !string.IsNullOrWhiteSpace(hostsRes.Detail) ? hostsRes.Detail : "hosts 黑洞解除失败";
+                error = "解除系统 hosts 黑洞失败（已保持锁死）：" + detail;
+                return false;
+            }
+            if (hasGate && hasManual)
+            {
+                string gateErr;
+                if (!platform.SetProxySelection(cfg, cfg.GateGroupName, cfg.ManualGroupName, out gateErr))
+                {
+                    if (requireHostsUnlock || (hostsRes != null && hostsRes.Ok))
+                    {
+                        HostsSyncResult rollbackRes = platform.SyncHostsBlackhole(true, stateDir);
+                        hostsRes = rollbackRes;
+                        bool rolledBack = rollbackRes != null && rollbackRes.Ok;
+                        error = rolledBack
+                            ? ("解除 Clash 门控锁失败（已保持锁死并恢复 hosts 黑洞）：" + gateErr)
+                            : ("解除 Clash 门控锁失败，且 hosts 黑洞回滚异常（请检查任务权限）：" + gateErr);
+                    }
+                    else
+                    {
+                        error = "解除 Clash 门控锁失败：" + gateErr;
+                    }
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public NetworkGuardState InspectStatus(bool probeExitIp)
+        {
+            DateTime utcNow = DateTime.UtcNow;
+            NetworkGuardConfig cfg;
+            NetworkGuardState snap;
+            lock (gate)
+            {
+                cfg = Clone(config);
+                snap = Clone(state);
+            }
+
+            StartupGuardSnapshot startupSnap = platform.InspectAndEnforceStartupGuard(false);
+            ClashSnapshot clash = platform.ReadClashSnapshot(cfg);
+            int effectivePort;
+            PortOwnerSnapshot activePortOwner;
+            bool portMismatch;
+            ResolveEffectivePort(cfg, clash, out effectivePort, out activePortOwner, out portMismatch);
+            SystemHardeningSummary hardening = platform.ReadSystemHardening(effectivePort);
+
+            List<ClashConnectionInfo> liveUnblockedClaudeConns = clash.Reachable
+                ? clash.Connections.Where(c => ClaudeTrafficMatcher.IsClaudeConnection(c) && !ClaudeTrafficMatcher.IsBlockedChain(c.Chains)).ToList()
+                : new List<ClashConnectionInfo>();
+
+            snap.LastAuditUtc = utcNow.ToString("o");
+            snap.EffectivePort = effectivePort;
+            snap.PortOwnerName = activePortOwner.Listening ? (activePortOwner.ProcessName ?? ("PID " + activePortOwner.Pid)) : "未监听";
+            snap.PortOwnerPid = activePortOwner.Pid;
+            snap.PortMismatch = portMismatch;
+            snap.ClashReachable = clash.Reachable;
+            snap.ControllerEndpoint = clash.ControllerEndpoint;
+            snap.ClashMode = clash.Mode;
+            snap.GateGroupPresent = clash.GateGroupPresent;
+            snap.GateCurrentTarget = clash.GateCurrentTarget;
+            snap.ManualGroupPresent = clash.ManualGroupPresent;
+            snap.ManualCurrentNode = clash.ManualCurrentNode;
+            snap.ManualGroupHasReject = clash.ManualGroupHasReject;
+            snap.ActiveClaudeConnections = liveUnblockedClaudeConns.Count;
+            snap.EdgeDnsHardened = hardening.EdgeDnsHardened;
+            snap.FirefoxPolicyLocked = hardening.FirefoxPolicyLocked;
+            snap.HostsTaskReady = hardening.HostsTaskReady;
+
+            if (startupSnap != null)
+            {
+                snap.CoworkServicePresent = startupSnap.CoworkServicePresent;
+                snap.CoworkServiceStartType = startupSnap.CoworkServiceStartType;
+                snap.CoworkServiceDisabled = startupSnap.CoworkServiceDisabled;
+                snap.ClaudeStartupLocked = startupSnap.ClaudeStartupLocked;
+                snap.ClaudeStartupState = startupSnap.ClaudeStartupState;
+                snap.StartupGuardNeedsElevation = startupSnap.NeedsElevation;
+                snap.StartupGuardRisk = !startupSnap.AllDisabled;
+                snap.StartupGuardSummary = startupSnap.Summary;
+                snap.StartupGuardDetail = startupSnap.Detail;
+            }
+
+            if (probeExitIp && effectivePort > 0)
+            {
+                ExitProbeResult probe = platform.ProbeExitIp(effectivePort, cfg.ProbeTimeoutMs);
+                snap.LastProbeUtc = utcNow.ToString("o");
+                if (probe.Ok)
+                {
+                    snap.LastObservedExitIp = probe.ExitIp;
+                    snap.LastLatencyMs = probe.LatencyMs;
+                    snap.LastProbeError = null;
+                }
+                else
+                {
+                    snap.LastProbeError = probe.Error;
+                }
+            }
+
+            return snap;
         }
 
         public NetworkGuardState Tick(bool forceExitProbe)
@@ -1475,12 +1754,34 @@ namespace ClaudeAccountSync
 
         internal NetworkGuardState Evaluate(bool forceExitProbe, DateTime utcNow)
         {
+            lock (evalGate)
+            {
+                return EvaluateLocked(forceExitProbe, utcNow);
+            }
+        }
+
+        NetworkGuardState EvaluateLocked(bool forceExitProbe, DateTime utcNow)
+        {
             NetworkGuardConfig cfg;
             bool shouldProbe;
             bool shouldAuditStartup;
+            long entryVersion;
+            bool currentlyLocked;
+            string currentLockCode;
+            int currentRecoveryCount;
+            DateTime lastRecProbeUtc;
+            DateTime lastRecSuccessUtc;
+            string prevAutoUnlockStatus;
             lock (gate)
             {
                 cfg = Clone(config);
+                entryVersion = stateVersion;
+                currentlyLocked = state.Locked;
+                currentLockCode = state.LockReasonCode;
+                currentRecoveryCount = state.ConsecutiveRecoverySuccesses;
+                lastRecProbeUtc = lastRecoveryProbeUtc;
+                lastRecSuccessUtc = lastRecoverySuccessUtc;
+                prevAutoUnlockStatus = state.AutoUnlockStatus;
                 int interval = state.ConsecutiveProbeFailures > 0 ? cfg.FastRecheckSeconds : cfg.ProbeIntervalSeconds;
                 shouldProbe = forceExitProbe || (cfg.Enabled && !state.Locked && (utcNow - lastProbeAttemptUtc).TotalSeconds >= interval);
                 shouldAuditStartup = forceExitProbe || lastStartupAuditUtc == DateTime.MinValue || (utcNow - lastStartupAuditUtc).TotalSeconds >= 60;
@@ -1496,24 +1797,10 @@ namespace ClaudeAccountSync
             }
 
             ClashSnapshot clash = platform.ReadClashSnapshot(cfg);
-            int effectivePort = cfg.ExpectedPort > 0 ? cfg.ExpectedPort : clash.MixedPort;
-            PortOwnerSnapshot activePortOwner = effectivePort > 0
-                ? platform.CheckPortOwner(effectivePort)
-                : new PortOwnerSnapshot { Port = 0 };
-            bool portMismatch = false;
-            if (cfg.ExpectedPort > 0 && clash.Reachable && clash.MixedPort > 0 && clash.MixedPort != cfg.ExpectedPort)
-            {
-                portMismatch = true;
-                if (!activePortOwner.Listening)
-                {
-                    PortOwnerSnapshot altOwner = platform.CheckPortOwner(clash.MixedPort);
-                    if (altOwner.Listening)
-                    {
-                        effectivePort = clash.MixedPort;
-                        activePortOwner = altOwner;
-                    }
-                }
-            }
+            int effectivePort;
+            PortOwnerSnapshot activePortOwner;
+            bool portMismatch;
+            ResolveEffectivePort(cfg, clash, out effectivePort, out activePortOwner, out portMismatch);
 
             SystemHardeningSummary hardening = platform.ReadSystemHardening(effectivePort);
 
@@ -1528,12 +1815,20 @@ namespace ClaudeAccountSync
                 : new List<ClashConnectionInfo>();
 
             bool newlyLocked = false;
+            bool autoUnlockedNow = false;
+            bool readyToAttemptAutoUnlock = false;
             string tripCode = null;
             string tripReason = null;
             ExitProbeResult probe = null;
+            int killedNow = 0;
+            HostsSyncResult hostsRes = null;
 
-            bool currentlyLocked;
-            lock (gate) currentlyLocked = state.Locked;
+            int nextRecoveryCount = currentRecoveryCount;
+            string nextAutoUnlockStatus = prevAutoUnlockStatus;
+            bool recoveryProbeAttempted = false;
+            bool recoveryWindowReset = false;
+            DateTime nextRecoverySuccessUtc = lastRecSuccessUtc;
+            string autoUnlockFailedMsg = null;
 
             bool hasGate = !string.IsNullOrWhiteSpace(cfg.GateGroupName);
             bool hasManual = !string.IsNullOrWhiteSpace(cfg.ManualGroupName);
@@ -1605,6 +1900,12 @@ namespace ClaudeAccountSync
                 {
                     lock (gate) lastProbeAttemptUtc = utcNow;
                     probe = platform.ProbeExitIp(effectivePort, cfg.ProbeTimeoutMs);
+                    bool staleAfterProbe;
+                    lock (gate) staleAfterProbe = (stateVersion != entryVersion);
+                    if (staleAfterProbe)
+                    {
+                        lock (gate) return Clone(state);
+                    }
                     if (probe.Ok)
                     {
                         if (cfg.StrictIpLock && !string.IsNullOrWhiteSpace(cfg.LockedExitIp) &&
@@ -1632,153 +1933,369 @@ namespace ClaudeAccountSync
                 lock (gate) lastProbeAttemptUtc = utcNow;
                 probe = platform.ProbeExitIp(effectivePort, cfg.ProbeTimeoutMs);
             }
-
-            // Execute lockdown or enforce ongoing lockdown outside the lock to avoid blocking UI reads.
-            int killedNow = 0;
-            HostsSyncResult hostsRes = null;
-            if (tripCode != null)
-            {
-                newlyLocked = true;
-                ApplyClashReject(cfg, clash);
-                killedNow = platform.CloseConnections(cfg, liveUnblockedClaudeConns.Select(c => c.Id));
-                hostsRes = platform.SyncHostsBlackhole(true, stateDir);
-            }
             else if (currentlyLocked)
             {
-                EnforceLockedClashReject(cfg, clash);
-                if (liveUnblockedClaudeConns.Count > 0)
-                    killedNow = platform.CloseConnections(cfg, liveUnblockedClaudeConns.Select(c => c.Id));
-                bool needHostsSync;
-                lock (gate) needHostsSync = !state.HostsBlackholeActive && hardening.HostsTaskReady;
-                if (needHostsSync) hostsRes = platform.SyncHostsBlackhole(true, stateDir);
+                bool autoEligible = cfg.Enabled && cfg.HasBaseline() && cfg.AutoUnlockEnabled && IsAutoUnlockEligibleReason(currentLockCode);
+                if (!autoEligible)
+                {
+                    nextRecoveryCount = 0;
+                    recoveryWindowReset = true;
+                    nextAutoUnlockStatus = BuildInactiveAutoUnlockStatus(cfg, currentLockCode);
+                }
+                else
+                {
+                    int stableTarget = Math.Max(1, cfg.AutoUnlockStableCount);
+                    int recInterval = Math.Max(1, cfg.AutoUnlockProbeIntervalSeconds);
+                    string blocker = CheckRecoveryPreconditions(cfg, clash, activePortOwner, effectivePort, portMismatch, violatingConns.Count);
+                    if (blocker != null)
+                    {
+                        nextRecoveryCount = 0;
+                        recoveryWindowReset = true;
+                        nextAutoUnlockStatus = blocker;
+                    }
+                    else
+                    {
+                        bool recoveryDue = lastRecProbeUtc == DateTime.MinValue || (utcNow - lastRecProbeUtc).TotalSeconds >= recInterval;
+                        if (recoveryDue || forceExitProbe)
+                        {
+                            recoveryProbeAttempted = true;
+                            probe = platform.ProbeExitIp(effectivePort, cfg.ProbeTimeoutMs);
+                            bool staleAfterProbe;
+                            lock (gate) staleAfterProbe = (stateVersion != entryVersion);
+                            if (staleAfterProbe)
+                            {
+                                lock (gate) return Clone(state);
+                            }
+
+                            if (probe.Ok)
+                            {
+                                bool ipOk = !cfg.StrictIpLock || string.IsNullOrWhiteSpace(cfg.LockedExitIp) ||
+                                    string.Equals(probe.ExitIp, cfg.LockedExitIp, StringComparison.OrdinalIgnoreCase);
+                                if (ipOk)
+                                {
+                                    bool windowElapsed = currentRecoveryCount == 0 ||
+                                        lastRecSuccessUtc == DateTime.MinValue ||
+                                        (utcNow - lastRecSuccessUtc).TotalSeconds >= recInterval;
+                                    if (windowElapsed)
+                                    {
+                                        nextRecoveryCount = currentRecoveryCount + 1;
+                                        nextRecoverySuccessUtc = utcNow;
+                                    }
+                                    else
+                                    {
+                                        nextRecoveryCount = currentRecoveryCount;
+                                    }
+
+                                    if (nextRecoveryCount >= stableTarget)
+                                    {
+                                        readyToAttemptAutoUnlock = true;
+                                    }
+                                    else
+                                    {
+                                        nextAutoUnlockStatus = "自动解锁核验中：固定节点已就位，网络稳定确认 " + nextRecoveryCount + "/" + stableTarget +
+                                            "（出口 " + probe.ExitIp + " · " + probe.LatencyMs + " ms），达标后自动放行。";
+                                    }
+                                }
+                                else
+                                {
+                                    nextRecoveryCount = 0;
+                                    recoveryWindowReset = true;
+                                    nextAutoUnlockStatus = "自动解锁等待中：实测出口 IP 为 " + probe.ExitIp + "（应为 " + cfg.LockedExitIp + "），稳定计数已清零。";
+                                }
+                            }
+                            else
+                            {
+                                nextRecoveryCount = 0;
+                                recoveryWindowReset = true;
+                                nextAutoUnlockStatus = "自动解锁等待中：固定节点已就位，出口代理仍不稳定（" + (probe.Error ?? "探测超时") + "），稍后复核。";
+                            }
+                        }
+                        else if (string.IsNullOrWhiteSpace(nextAutoUnlockStatus))
+                        {
+                            nextAutoUnlockStatus = nextRecoveryCount > 0
+                                ? ("自动解锁核验中：固定节点已就位，网络稳定确认 " + nextRecoveryCount + "/" + stableTarget + "，等待下一次稳定采样。")
+                                : "自动解锁待命：固定节点已就位，等待稳定核验采样。";
+                        }
+                    }
+                }
             }
 
+            // Serialize external mutations (Clash gate / kill / hosts) + atomic state commit under mutationGate.
             NetworkGuardState snapshot;
             bool fireLockAlert = false;
+            bool fireAutoUnlockAlert = false;
             bool fireStartupRiskAlert = false;
-            lock (gate)
+            lock (mutationGate)
             {
-                state.LastAuditUtc = utcNow.ToString("o");
-                state.EffectivePort = effectivePort;
-                state.PortOwnerName = activePortOwner.Listening ? (activePortOwner.ProcessName ?? ("PID " + activePortOwner.Pid)) : "未监听";
-                state.PortOwnerPid = activePortOwner.Pid;
-                state.PortMismatch = portMismatch;
-                state.ClashReachable = clash.Reachable;
-                state.ControllerEndpoint = clash.ControllerEndpoint;
-                state.ClashMode = clash.Mode;
-                state.GateGroupPresent = clash.GateGroupPresent;
-                state.GateCurrentTarget = newlyLocked && clash.Reachable && clash.GateGroupPresent ? "REJECT" : clash.GateCurrentTarget;
-                state.ManualGroupPresent = clash.ManualGroupPresent;
-                state.ManualCurrentNode = newlyLocked && !clash.GateGroupPresent && clash.ManualGroupPresent && clash.ManualGroupHasReject
-                    ? "REJECT"
-                    : clash.ManualCurrentNode;
-                state.ManualGroupHasReject = clash.ManualGroupHasReject;
-                state.ActiveClaudeConnections = liveUnblockedClaudeConns.Count;
-                state.EdgeDnsHardened = hardening.EdgeDnsHardened;
-                state.FirefoxPolicyLocked = hardening.FirefoxPolicyLocked;
-                state.HostsTaskReady = hardening.HostsTaskReady;
-
-                if (startupSnap != null)
+                bool staleNow;
+                bool currentLockedInGate;
+                bool currentEnabledInGate;
+                bool currentAutoUnlockInGate;
+                bool currentHasBaselineInGate;
+                string currentReasonInGate;
+                bool currentHostsActiveInGate;
+                lock (gate)
                 {
-                    bool prevRisk = state.StartupGuardRisk;
-                    state.CoworkServicePresent = startupSnap.CoworkServicePresent;
-                    state.CoworkServiceStartType = startupSnap.CoworkServiceStartType;
-                    state.CoworkServiceDisabled = startupSnap.CoworkServiceDisabled;
-                    state.ClaudeStartupLocked = startupSnap.ClaudeStartupLocked;
-                    state.ClaudeStartupState = startupSnap.ClaudeStartupState;
-                    state.StartupGuardNeedsElevation = startupSnap.NeedsElevation;
-                    state.StartupGuardRisk = !startupSnap.AllDisabled;
-                    state.StartupGuardSummary = startupSnap.Summary;
-                    state.StartupGuardDetail = startupSnap.Detail;
+                    staleNow = (stateVersion != entryVersion);
+                    currentLockedInGate = state.Locked;
+                    currentEnabledInGate = config.Enabled;
+                    currentAutoUnlockInGate = config.AutoUnlockEnabled;
+                    currentHasBaselineInGate = config.HasBaseline();
+                    currentReasonInGate = state.LockReasonCode;
+                    currentHostsActiveInGate = state.HostsBlackholeActive;
+                }
+                if (staleNow)
+                {
+                    lock (gate) return Clone(state);
+                }
 
-                    if (startupSnap.AutoFixedItems != null && startupSnap.AutoFixedItems.Count > 0)
-                    {
-                        string fixedMsg = "防自启巡检已自动压制 Claude/Cowork 自启项：" + string.Join("；", startupSnap.AutoFixedItems.ToArray());
-                        AddEvent("info", "STARTUP_AUTO_BLOCKED", fixedMsg, utcNow);
-                        logSink("NETWORK-GUARD STARTUP_AUTO_BLOCKED " + fixedMsg);
-                    }
+                if (readyToAttemptAutoUnlock && currentLockedInGate && currentEnabledInGate && currentHasBaselineInGate &&
+                    currentAutoUnlockInGate && IsAutoUnlockEligibleReason(currentReasonInGate))
+                {
+                    // Re-read Clash snapshot & port ownership inside mutationGate to close TOCTOU window during ProbeExitIp.
+                    clash = platform.ReadClashSnapshot(cfg);
+                    ResolveEffectivePort(cfg, clash, out effectivePort, out activePortOwner, out portMismatch);
+                    claudeConns = clash.Reachable
+                        ? clash.Connections.Where(c => ClaudeTrafficMatcher.IsClaudeConnection(c)).ToList()
+                        : new List<ClashConnectionInfo>();
+                    liveUnblockedClaudeConns = claudeConns
+                        .Where(c => !ClaudeTrafficMatcher.IsBlockedChain(c.Chains))
+                        .ToList();
+                    violatingConns = cfg.HasBaseline()
+                        ? liveUnblockedClaudeConns.Where(c => !ClaudeTrafficMatcher.IsConnectionCompliant(c, cfg)).ToList()
+                        : new List<ClashConnectionInfo>();
 
-                    if (state.StartupGuardRisk)
+                    string recheckBlocker = CheckRecoveryPreconditions(cfg, clash, activePortOwner, effectivePort, portMismatch, violatingConns.Count);
+                    if (recheckBlocker != null)
                     {
-                        if (cfg.Enabled && (!prevRisk || !startupRiskAlerted))
-                        {
-                            startupRiskAlerted = true;
-                            fireStartupRiskAlert = true;
-                            string riskMsg = (startupSnap.Summary ?? "检测到 Claude/Cowork 自启动风险") + "（可在检查站点击「一键禁用自启」处理）。";
-                            AddEvent("warn", "STARTUP_RISK", riskMsg, utcNow);
-                            logSink("NETWORK-GUARD STARTUP_RISK " + riskMsg);
-                        }
+                        nextRecoveryCount = 0;
+                        recoveryWindowReset = true;
+                        nextAutoUnlockStatus = recheckBlocker;
                     }
                     else
                     {
-                        if (prevRisk)
+                        bool requireHostsUnlock = currentHostsActiveInGate || hardening.HostsTaskReady;
+                        string unlockErr;
+                        if (TryCommitUnlock(cfg, hasGate, hasManual, requireHostsUnlock, out hostsRes, out unlockErr))
                         {
-                            AddEvent("info", "STARTUP_SECURED", "Claude / Cowork 开机自启动已全部禁止：" + (startupSnap.Summary ?? "全部安全"), utcNow);
-                            logSink("NETWORK-GUARD STARTUP_SECURED " + startupSnap.Summary);
+                            autoUnlockedNow = true;
+                            nextRecoveryCount = 0;
+                            nextAutoUnlockStatus = null;
                         }
-                        startupRiskAlerted = false;
-                    }
-                }
-
-                if (killedNow > 0) state.TotalKilledConnections += killedNow;
-                if (hostsRes != null)
-                {
-                    state.HostsBlackholeActive = hostsRes.Ok && hostsRes.AppliedLock;
-                    state.HostsSyncDetail = hostsRes.Detail;
-                }
-
-                if (probe != null)
-                {
-                    state.LastProbeUtc = utcNow.ToString("o");
-                    if (probe.Ok)
-                    {
-                        state.LastObservedExitIp = probe.ExitIp;
-                        state.LastLatencyMs = probe.LatencyMs;
-                        state.LastProbeError = null;
-                        state.ConsecutiveProbeFailures = 0;
-                        state.PendingWarning = null;
-                    }
-                    else
-                    {
-                        state.LastProbeError = probe.Error;
-                        if (cfg.Enabled && cfg.HasBaseline())
+                        else
                         {
-                            state.ConsecutiveProbeFailures++;
-                            if (tripCode == null)
+                            nextRecoveryCount = 0;
+                            recoveryWindowReset = true;
+                            autoUnlockFailedMsg = unlockErr;
+                            nextAutoUnlockStatus = "自动解锁提交失败，已保持锁死并重置核验（" + unlockErr + "）。";
+                        }
+                    }
+                }
+
+                if (tripCode != null)
+                {
+                    if (!currentLockedInGate && currentEnabledInGate && currentHasBaselineInGate)
+                    {
+                        newlyLocked = true;
+                        ApplyClashReject(cfg, clash);
+                        killedNow = platform.CloseConnections(cfg, liveUnblockedClaudeConns.Select(c => c.Id));
+                        hostsRes = platform.SyncHostsBlackhole(true, stateDir);
+                    }
+                }
+                else if (currentlyLocked && !autoUnlockedNow && currentLockedInGate)
+                {
+                    EnforceLockedClashReject(cfg, clash);
+                    if (liveUnblockedClaudeConns.Count > 0)
+                        killedNow = platform.CloseConnections(cfg, liveUnblockedClaudeConns.Select(c => c.Id));
+                    if (hostsRes == null && !currentHostsActiveInGate && hardening.HostsTaskReady)
+                        hostsRes = platform.SyncHostsBlackhole(true, stateDir);
+                }
+
+                lock (gate)
+                {
+                    state.LastAuditUtc = utcNow.ToString("o");
+                    state.EffectivePort = effectivePort;
+                    state.PortOwnerName = activePortOwner.Listening ? (activePortOwner.ProcessName ?? ("PID " + activePortOwner.Pid)) : "未监听";
+                    state.PortOwnerPid = activePortOwner.Pid;
+                    state.PortMismatch = portMismatch;
+                    state.ClashReachable = clash.Reachable;
+                    state.ControllerEndpoint = clash.ControllerEndpoint;
+                    state.ClashMode = clash.Mode;
+                    state.GateGroupPresent = clash.GateGroupPresent;
+                    state.GateCurrentTarget = autoUnlockedNow && hasGate && hasManual
+                        ? cfg.ManualGroupName
+                        : (newlyLocked && clash.Reachable && clash.GateGroupPresent ? "REJECT" : clash.GateCurrentTarget);
+                    state.ManualGroupPresent = clash.ManualGroupPresent;
+                    state.ManualCurrentNode = newlyLocked && !clash.GateGroupPresent && clash.ManualGroupPresent && clash.ManualGroupHasReject
+                        ? "REJECT"
+                        : clash.ManualCurrentNode;
+                    state.ManualGroupHasReject = clash.ManualGroupHasReject;
+                    state.ActiveClaudeConnections = liveUnblockedClaudeConns.Count;
+                    state.EdgeDnsHardened = hardening.EdgeDnsHardened;
+                    state.FirefoxPolicyLocked = hardening.FirefoxPolicyLocked;
+                    state.HostsTaskReady = hardening.HostsTaskReady;
+
+                    if (startupSnap != null)
+                    {
+                        bool prevRisk = state.StartupGuardRisk;
+                        state.CoworkServicePresent = startupSnap.CoworkServicePresent;
+                        state.CoworkServiceStartType = startupSnap.CoworkServiceStartType;
+                        state.CoworkServiceDisabled = startupSnap.CoworkServiceDisabled;
+                        state.ClaudeStartupLocked = startupSnap.ClaudeStartupLocked;
+                        state.ClaudeStartupState = startupSnap.ClaudeStartupState;
+                        state.StartupGuardNeedsElevation = startupSnap.NeedsElevation;
+                        state.StartupGuardRisk = !startupSnap.AllDisabled;
+                        state.StartupGuardSummary = startupSnap.Summary;
+                        state.StartupGuardDetail = startupSnap.Detail;
+
+                        if (startupSnap.AutoFixedItems != null && startupSnap.AutoFixedItems.Count > 0)
+                        {
+                            string fixedMsg = "防自启巡检已自动压制 Claude/Cowork 自启项：" + string.Join("；", startupSnap.AutoFixedItems.ToArray());
+                            AddEvent("info", "STARTUP_AUTO_BLOCKED", fixedMsg, utcNow);
+                            logSink("NETWORK-GUARD STARTUP_AUTO_BLOCKED " + fixedMsg);
+                        }
+
+                        if (state.StartupGuardRisk)
+                        {
+                            if (cfg.Enabled && (!prevRisk || !startupRiskAlerted))
                             {
-                                state.PendingWarning = "检测到第 " + state.ConsecutiveProbeFailures + "/" + cfg.MaxConsecutiveFlapFailures +
-                                    " 次出口探测异常，将在 " + cfg.FastRecheckSeconds + " 秒后复核；若继续失败将自动锁死。";
-                                AddEvent("warn", "PROBE_RETRY", state.PendingWarning + "（" + probe.Error + "）", utcNow);
+                                startupRiskAlerted = true;
+                                fireStartupRiskAlert = true;
+                                string riskMsg = (startupSnap.Summary ?? "检测到 Claude/Cowork 自启动风险") + "（可在检查站点击「一键禁用自启」处理）。";
+                                AddEvent("warn", "STARTUP_RISK", riskMsg, utcNow);
+                                logSink("NETWORK-GUARD STARTUP_RISK " + riskMsg);
+                            }
+                        }
+                        else
+                        {
+                            if (prevRisk)
+                            {
+                                AddEvent("info", "STARTUP_SECURED", "Claude / Cowork 开机自启动已全部禁止：" + (startupSnap.Summary ?? "全部安全"), utcNow);
+                                logSink("NETWORK-GUARD STARTUP_SECURED " + startupSnap.Summary);
+                            }
+                            startupRiskAlerted = false;
+                        }
+                    }
+
+                    if (killedNow > 0) state.TotalKilledConnections += killedNow;
+                    if (hostsRes != null)
+                    {
+                        if (hostsRes.Ok)
+                            state.HostsBlackholeActive = hostsRes.AppliedLock;
+                        else if (hostsRes.AppliedLock)
+                            state.HostsBlackholeActive = true;
+                        state.HostsSyncDetail = hostsRes.Detail;
+                    }
+
+                    if (probe != null)
+                    {
+                        state.LastProbeUtc = utcNow.ToString("o");
+                        if (probe.Ok)
+                        {
+                            state.LastObservedExitIp = probe.ExitIp;
+                            state.LastLatencyMs = probe.LatencyMs;
+                            state.LastProbeError = null;
+                            state.ConsecutiveProbeFailures = 0;
+                            state.PendingWarning = null;
+                        }
+                        else
+                        {
+                            state.LastProbeError = probe.Error;
+                            if (!currentlyLocked && cfg.Enabled && cfg.HasBaseline())
+                            {
+                                state.ConsecutiveProbeFailures++;
+                                if (tripCode == null)
+                                {
+                                    state.PendingWarning = "检测到第 " + state.ConsecutiveProbeFailures + "/" + cfg.MaxConsecutiveFlapFailures +
+                                        " 次出口探测异常，将在 " + cfg.FastRecheckSeconds + " 秒后复核；若继续失败将自动锁死。";
+                                    AddEvent("warn", "PROBE_RETRY", state.PendingWarning + "（" + probe.Error + "）", utcNow);
+                                }
                             }
                         }
                     }
-                }
 
-                if (newlyLocked)
-                {
-                    state.Locked = true;
-                    state.LockReasonCode = tripCode;
-                    state.LockReason = tripReason;
-                    state.LockedAtUtc = utcNow.ToString("o");
-                    state.PendingWarning = null;
-                    alertPendingForCurrentLock = true;
-                    fireLockAlert = true;
-                    AddEvent("lock", tripCode, tripReason + (killedNow > 0 ? "（已断开 " + killedNow + " 条活跃连接）" : ""), utcNow);
-                    logSink("NETWORK-GUARD LOCKDOWN [" + tripCode + "] " + tripReason);
-                }
-                else if (killedNow > 0 && state.Locked)
-                {
-                    AddEvent("warn", "ENFORCE_KILL", "锁死状态下拦截并断开了 " + killedNow + " 条新的 Claude / Anthropic 连接。", utcNow);
-                }
+                    if (newlyLocked)
+                    {
+                        stateVersion++;
+                        state.Locked = true;
+                        state.LockReasonCode = tripCode;
+                        state.LockReason = tripReason;
+                        state.LockedAtUtc = utcNow.ToString("o");
+                        state.PendingWarning = null;
+                        state.ConsecutiveRecoverySuccesses = 0;
+                        lastRecoveryProbeUtc = utcNow;
+                        lastRecoverySuccessUtc = DateTime.MinValue;
+                        bool singleRejectedOnLock = !hasGate && hasManual &&
+                            string.Equals(state.ManualCurrentNode, "REJECT", StringComparison.OrdinalIgnoreCase);
+                        state.AutoUnlockStatus = !cfg.Enabled || !cfg.HasBaseline() || !cfg.AutoUnlockEnabled || !IsAutoUnlockEligibleReason(tripCode)
+                            ? BuildInactiveAutoUnlockStatus(cfg, tripCode)
+                            : (singleRejectedOnLock
+                                ? "单组模式已将代理组切至 REJECT，不自动改动代理组；请手动点击「核验并解锁」恢复（配置双组门控后支持无人值守自动解锁）。"
+                                : "自动解锁待命：将在确认切回固定节点并连续 " + Math.Max(1, cfg.AutoUnlockStableCount) + " 次稳定测通后自动放行。");
+                        alertPendingForCurrentLock = true;
+                        fireLockAlert = true;
+                        AddEvent("lock", tripCode, tripReason + (killedNow > 0 ? "（已断开 " + killedNow + " 条活跃连接）" : ""), utcNow);
+                        logSink("NETWORK-GUARD LOCKDOWN [" + tripCode + "] " + tripReason);
+                    }
+                    else if (autoUnlockedNow)
+                    {
+                        stateVersion++;
+                        state.Locked = false;
+                        state.LockReasonCode = null;
+                        state.LockReason = null;
+                        state.LockedAtUtc = null;
+                        state.ConsecutiveProbeFailures = 0;
+                        state.ConsecutiveRecoverySuccesses = 0;
+                        state.AutoUnlockStatus = null;
+                        state.PendingWarning = null;
+                        state.HostsBlackholeActive = false;
+                        lastProbeAttemptUtc = utcNow;
+                        lastRecoveryProbeUtc = DateTime.MinValue;
+                        lastRecoverySuccessUtc = DateTime.MinValue;
+                        alertPendingForCurrentLock = false;
+                        fireAutoUnlockAlert = true;
+                        int stableTarget = Math.Max(1, cfg.AutoUnlockStableCount);
+                        string nodeLabel = string.IsNullOrWhiteSpace(clash.ManualCurrentNode) ? "固定节点" : ("固定节点「" + clash.ManualCurrentNode + "」");
+                        string autoMsg = "已连续 " + stableTarget + " 次核验稳定并自动解锁：" + nodeLabel +
+                            "，出口 IP " + probe.ExitIp + "（" + probe.LatencyMs + " ms）。";
+                        AddEvent("unlock", "AUTO_UNLOCKED", autoMsg, utcNow);
+                        logSink("NETWORK-GUARD AUTO_UNLOCKED ip=" + probe.ExitIp + " node=" + clash.ManualCurrentNode);
+                    }
+                    else if (currentlyLocked)
+                    {
+                        state.ConsecutiveRecoverySuccesses = nextRecoveryCount;
+                        state.AutoUnlockStatus = nextAutoUnlockStatus;
+                        if (recoveryProbeAttempted) lastRecoveryProbeUtc = utcNow;
+                        else if (recoveryWindowReset) lastRecoveryProbeUtc = DateTime.MinValue;
+                        lastRecoverySuccessUtc = recoveryWindowReset ? DateTime.MinValue : nextRecoverySuccessUtc;
+                        if (!string.IsNullOrEmpty(autoUnlockFailedMsg))
+                        {
+                            AddEvent("warn", "AUTO_UNLOCK_FAILED", autoUnlockFailedMsg, utcNow);
+                            logSink("NETWORK-GUARD AUTO_UNLOCK_FAILED " + autoUnlockFailedMsg);
+                        }
+                        if (killedNow > 0)
+                            AddEvent("warn", "ENFORCE_KILL", "锁死状态下拦截并断开了 " + killedNow + " 条新的 Claude / Anthropic 连接。", utcNow);
+                    }
+                    else
+                    {
+                        state.ConsecutiveRecoverySuccesses = 0;
+                        state.AutoUnlockStatus = null;
+                    }
 
-                SaveState();
-                snapshot = Clone(state);
+                    SaveState();
+                    snapshot = Clone(state);
+                }
             }
 
             RaiseStateChanged(snapshot);
             if (fireLockAlert)
             {
                 var handler = LockdownTriggered;
+                if (handler != null) handler(snapshot);
+            }
+            if (fireAutoUnlockAlert)
+            {
+                var handler = AutoUnlocked;
                 if (handler != null) handler(snapshot);
             }
             if (fireStartupRiskAlert)
@@ -1827,34 +2344,42 @@ namespace ClaudeAccountSync
         public NetworkGuardActionResult ManualLock(string reason)
         {
             DateTime utcNow = DateTime.UtcNow;
-            NetworkGuardConfig cfg;
-            lock (gate) cfg = Clone(config);
-            ClashSnapshot clash = platform.ReadClashSnapshot(cfg);
-            ApplyClashReject(cfg, clash);
-            var ids = clash.Reachable
-                ? clash.Connections.Where(c => ClaudeTrafficMatcher.IsClaudeConnection(c) && !ClaudeTrafficMatcher.IsBlockedChain(c.Chains)).Select(c => c.Id).ToList()
-                : new List<string>();
-            int killed = platform.CloseConnections(cfg, ids);
-            HostsSyncResult hostsRes = platform.SyncHostsBlackhole(true, stateDir);
-
             NetworkGuardState snapshot;
-            lock (gate)
+            lock (mutationGate)
             {
-                state.Locked = true;
-                state.LockReasonCode = "MANUAL_LOCK";
-                state.LockReason = string.IsNullOrWhiteSpace(reason) ? "由用户手动触发紧急暂停锁死。" : reason;
-                state.LockedAtUtc = utcNow.ToString("o");
-                if (clash.Reachable && clash.GateGroupPresent) state.GateCurrentTarget = "REJECT";
-                else if (clash.Reachable && clash.ManualGroupPresent && clash.ManualGroupHasReject) state.ManualCurrentNode = "REJECT";
-                state.TotalKilledConnections += killed;
-                state.HostsBlackholeActive = hostsRes.Ok && hostsRes.AppliedLock;
-                state.HostsSyncDetail = hostsRes.Detail;
-                state.PendingWarning = null;
-                alertPendingForCurrentLock = false;
-                AddEvent("lock", "MANUAL_LOCK", state.LockReason + (killed > 0 ? "（已断开 " + killed + " 条连接）" : ""), utcNow);
-                logSink("NETWORK-GUARD MANUAL_LOCK killed=" + killed);
-                SaveState();
-                snapshot = Clone(state);
+                NetworkGuardConfig cfg;
+                lock (gate) cfg = Clone(config);
+                ClashSnapshot clash = platform.ReadClashSnapshot(cfg);
+                ApplyClashReject(cfg, clash);
+                var ids = clash.Reachable
+                    ? clash.Connections.Where(c => ClaudeTrafficMatcher.IsClaudeConnection(c) && !ClaudeTrafficMatcher.IsBlockedChain(c.Chains)).Select(c => c.Id).ToList()
+                    : new List<string>();
+                int killed = platform.CloseConnections(cfg, ids);
+                HostsSyncResult hostsRes = platform.SyncHostsBlackhole(true, stateDir);
+
+                lock (gate)
+                {
+                    stateVersion++;
+                    state.Locked = true;
+                    state.LockReasonCode = "MANUAL_LOCK";
+                    state.LockReason = string.IsNullOrWhiteSpace(reason) ? "由用户手动触发紧急暂停锁死。" : reason;
+                    state.LockedAtUtc = utcNow.ToString("o");
+                    if (clash.Reachable && clash.GateGroupPresent) state.GateCurrentTarget = "REJECT";
+                    else if (clash.Reachable && clash.ManualGroupPresent && clash.ManualGroupHasReject) state.ManualCurrentNode = "REJECT";
+                    state.TotalKilledConnections += killed;
+                    state.HostsBlackholeActive = hostsRes != null && hostsRes.Ok && hostsRes.AppliedLock;
+                    state.HostsSyncDetail = hostsRes != null ? hostsRes.Detail : state.HostsSyncDetail;
+                    state.PendingWarning = null;
+                    state.ConsecutiveRecoverySuccesses = 0;
+                    state.AutoUnlockStatus = BuildInactiveAutoUnlockStatus(config, "MANUAL_LOCK");
+                    lastRecoveryProbeUtc = utcNow;
+                    lastRecoverySuccessUtc = DateTime.MinValue;
+                    alertPendingForCurrentLock = false;
+                    AddEvent("lock", "MANUAL_LOCK", state.LockReason + (killed > 0 ? "（已断开 " + killed + " 条连接）" : ""), utcNow);
+                    logSink("NETWORK-GUARD MANUAL_LOCK killed=" + killed);
+                    SaveState();
+                    snapshot = Clone(state);
+                }
             }
             RaiseStateChanged(snapshot);
             return new NetworkGuardActionResult { Ok = true, Message = "已暂停锁死 Claude / Anthropic 相关流量。", State = snapshot };
@@ -1864,7 +2389,12 @@ namespace ClaudeAccountSync
         {
             DateTime utcNow = DateTime.UtcNow;
             NetworkGuardConfig cfg;
-            lock (gate) cfg = Clone(config);
+            long entryVersion;
+            lock (gate)
+            {
+                cfg = Clone(config);
+                entryVersion = stateVersion;
+            }
 
             ClashSnapshot clash = platform.ReadClashSnapshot(cfg);
             if (!clash.Reachable)
@@ -1926,41 +2456,110 @@ namespace ClaudeAccountSync
                 return FailUnlock("无法解锁：当前实测出口 IP 为 " + probe.ExitIp + "，与锁定基准 IP " + cfg.LockedExitIp + " 不符！");
             }
 
-            HostsSyncResult hostsRes = platform.SyncHostsBlackhole(false, stateDir);
-            if (hasGate && hasManual)
+            SystemHardeningSummary hardening = platform.ReadSystemHardening(effectivePort);
+            NetworkGuardState snapshot = null;
+            string failMessage = null;
+            lock (mutationGate)
             {
-                string gateErr;
-                if (!platform.SetProxySelection(cfg, cfg.GateGroupName, cfg.ManualGroupName, out gateErr))
-                    return FailUnlock("解除 Clash 门控锁失败：" + gateErr);
+                bool staleBeforeCommit;
+                bool requireHostsUnlock;
+                lock (gate)
+                {
+                    staleBeforeCommit = (stateVersion != entryVersion);
+                    requireHostsUnlock = state.HostsBlackholeActive || hardening.HostsTaskReady;
+                }
+                if (staleBeforeCommit)
+                {
+                    if (singleGroupWasRejected) ApplyClashReject(cfg, clash);
+                    failMessage = "无法解锁：核验期间检查站状态已发生变更，请重新核验。";
+                }
+                else
+                {
+                    clash = platform.ReadClashSnapshot(cfg);
+                    bool pm;
+                    ResolveEffectivePort(cfg, clash, out effectivePort, out portOwner, out pm);
+                    if (!clash.Reachable)
+                        failMessage = "无法解锁：核验期间 Clash / Mihomo 核心已离线。";
+                    else if (pm)
+                        failMessage = "无法解锁：核验期间 Clash 混合端口已发生变化。";
+                    else if (effectivePort <= 0 || !portOwner.Listening || !IsExpectedProxyProcess(portOwner.ProcessName, cfg.ExpectedProcess))
+                        failMessage = "无法解锁：核验期间代理端口 " + effectivePort + " 归属发生变化。";
+                    else if (cfg.RequireRuleMode && !string.Equals(clash.Mode, "rule", StringComparison.OrdinalIgnoreCase))
+                        failMessage = "无法解锁：核验期间 Clash 模式已偏离 rule（当前为 " + (clash.Mode ?? "未知") + "）。";
+                    else if (hasGate && !clash.GateGroupPresent)
+                        failMessage = "无法解锁：核验期间缺少门控组「" + cfg.GateGroupName + "」。";
+                    else if (hasManual && (!clash.ManualGroupPresent || ClaudeTrafficMatcher.IsForbiddenNodeName(clash.ManualCurrentNode, cfg) ||
+                        (cfg.StrictNodeLock && !string.IsNullOrWhiteSpace(cfg.LockedNodeName) &&
+                         !string.Equals(clash.ManualCurrentNode, cfg.LockedNodeName, StringComparison.Ordinal))))
+                        failMessage = "无法解锁：核验期间「" + cfg.ManualGroupName + "」节点已偏离锁定节点。";
+
+                    if (failMessage != null)
+                    {
+                        if (singleGroupWasRejected) ApplyClashReject(cfg, clash);
+                    }
+                    else
+                    {
+                        HostsSyncResult hostsRes;
+                        string unlockErr;
+                        if (!TryCommitUnlock(cfg, hasGate, hasManual, requireHostsUnlock, out hostsRes, out unlockErr))
+                        {
+                            if (singleGroupWasRejected) ApplyClashReject(cfg, clash);
+                            lock (gate)
+                            {
+                                if (hostsRes != null)
+                                {
+                                    if (hostsRes.Ok)
+                                        state.HostsBlackholeActive = hostsRes.AppliedLock;
+                                    else if (hostsRes.AppliedLock)
+                                        state.HostsBlackholeActive = true;
+                                    state.HostsSyncDetail = hostsRes.Detail;
+                                }
+                                state.ConsecutiveRecoverySuccesses = 0;
+                                lastRecoverySuccessUtc = DateTime.MinValue;
+                            }
+                            failMessage = unlockErr;
+                        }
+                        else
+                        {
+                            lock (gate)
+                            {
+                                stateVersion++;
+                                state.Locked = false;
+                                state.LockReasonCode = null;
+                                state.LockReason = null;
+                                state.LockedAtUtc = null;
+                                state.ConsecutiveProbeFailures = 0;
+                                state.ConsecutiveRecoverySuccesses = 0;
+                                state.AutoUnlockStatus = null;
+                                state.LastObservedExitIp = probe.ExitIp;
+                                state.LastLatencyMs = probe.LatencyMs;
+                                state.LastProbeUtc = utcNow.ToString("o");
+                                state.LastProbeError = null;
+                                state.PendingWarning = null;
+                                if (hasGate && hasManual) state.GateCurrentTarget = cfg.ManualGroupName;
+                                state.ManualCurrentNode = clash.ManualCurrentNode;
+                                state.EffectivePort = effectivePort;
+                                state.HostsBlackholeActive = false;
+                                state.HostsSyncDetail = hostsRes != null ? hostsRes.Detail : state.HostsSyncDetail;
+                                lastProbeAttemptUtc = utcNow;
+                                lastRecoveryProbeUtc = DateTime.MinValue;
+                                lastRecoverySuccessUtc = DateTime.MinValue;
+                                alertPendingForCurrentLock = false;
+                                string nodeLabel = string.IsNullOrWhiteSpace(clash.ManualCurrentNode) ? "当前代理" : ("节点「" + clash.ManualCurrentNode + "」");
+                                AddEvent("unlock", "VERIFIED_UNLOCK",
+                                    "核验通过并恢复放行：" + nodeLabel + "，出口 IP " + probe.ExitIp + "（" + probe.LatencyMs + " ms）。", utcNow);
+                                logSink("NETWORK-GUARD UNLOCKED ip=" + probe.ExitIp + " node=" + clash.ManualCurrentNode);
+                                SaveState();
+                                snapshot = Clone(state);
+                            }
+                        }
+                    }
+                }
             }
 
-            NetworkGuardState snapshot;
-            lock (gate)
-            {
-                state.Locked = false;
-                state.LockReasonCode = null;
-                state.LockReason = null;
-                state.LockedAtUtc = null;
-                state.ConsecutiveProbeFailures = 0;
-                state.LastObservedExitIp = probe.ExitIp;
-                state.LastLatencyMs = probe.LatencyMs;
-                state.LastProbeUtc = utcNow.ToString("o");
-                state.LastProbeError = null;
-                state.PendingWarning = null;
-                if (hasGate && hasManual) state.GateCurrentTarget = cfg.ManualGroupName;
-                state.ManualCurrentNode = clash.ManualCurrentNode;
-                state.EffectivePort = effectivePort;
-                state.HostsBlackholeActive = false;
-                state.HostsSyncDetail = hostsRes.Detail;
-                lastProbeAttemptUtc = utcNow;
-                alertPendingForCurrentLock = false;
-                string nodeLabel = string.IsNullOrWhiteSpace(clash.ManualCurrentNode) ? "当前代理" : ("节点「" + clash.ManualCurrentNode + "」");
-                AddEvent("unlock", "VERIFIED_UNLOCK",
-                    "核验通过并恢复放行：" + nodeLabel + "，出口 IP " + probe.ExitIp + "（" + probe.LatencyMs + " ms）。", utcNow);
-                logSink("NETWORK-GUARD UNLOCKED ip=" + probe.ExitIp + " node=" + clash.ManualCurrentNode);
-                SaveState();
-                snapshot = Clone(state);
-            }
+            if (failMessage != null)
+                return FailUnlock(failMessage);
+
             RaiseStateChanged(snapshot);
             return new NetworkGuardActionResult
             {
@@ -2003,32 +2602,39 @@ namespace ClaudeAccountSync
                 return FailUnlock("无法标定：经端口 " + port + " 探测出口 IP 失败（" + probe.Error + "）。");
 
             NetworkGuardState snapshot;
-            lock (gate)
+            lock (mutationGate)
             {
-                config.ManualGroupName = targetGroup;
-                config.LockedNodeName = currentNode;
-                config.LockedExitIp = probe.ExitIp;
-                if (config.ExpectedPort <= 0 && port > 0) config.ExpectedPort = port;
-                if (string.IsNullOrWhiteSpace(config.ExpectedProcess) && portOwner.Listening && !string.IsNullOrWhiteSpace(portOwner.ProcessName))
-                    config.ExpectedProcess = portOwner.ProcessName;
-                if (enableAfterCalibrate) config.Enabled = true;
-                config.Normalize();
-                SaveConfig();
+                lock (gate)
+                {
+                    stateVersion++;
+                    config.ManualGroupName = targetGroup;
+                    config.LockedNodeName = currentNode;
+                    config.LockedExitIp = probe.ExitIp;
+                    if (config.ExpectedPort <= 0 && port > 0) config.ExpectedPort = port;
+                    if (string.IsNullOrWhiteSpace(config.ExpectedProcess) && portOwner.Listening && !string.IsNullOrWhiteSpace(portOwner.ProcessName))
+                        config.ExpectedProcess = portOwner.ProcessName;
+                    if (enableAfterCalibrate) config.Enabled = true;
+                    config.Normalize();
+                    SaveConfig();
 
-                state.EffectivePort = port;
-                state.PortOwnerName = portOwner.Listening ? portOwner.ProcessName : state.PortOwnerName;
-                state.PortOwnerPid = portOwner.Pid;
-                state.PortMismatch = false;
-                state.ManualGroupPresent = true;
-                state.ManualCurrentNode = currentNode;
-                state.LastObservedExitIp = probe.ExitIp;
-                state.LastLatencyMs = probe.LatencyMs;
-                state.LastProbeUtc = utcNow.ToString("o");
-                state.LastProbeError = null;
-                AddEvent("info", "CALIBRATED", "已将锁定基准更新为代理组「" + config.ManualGroupName + "」→ 节点「" + config.LockedNodeName + "」，出口 IP " + config.LockedExitIp + "。", utcNow);
-                logSink("NETWORK-GUARD CALIBRATED group=" + config.ManualGroupName + " node=" + config.LockedNodeName + " ip=" + config.LockedExitIp);
-                SaveState();
-                snapshot = Clone(state);
+                    state.ConsecutiveRecoverySuccesses = 0;
+                    lastRecoveryProbeUtc = DateTime.MinValue;
+                    lastRecoverySuccessUtc = DateTime.MinValue;
+                    state.EffectivePort = port;
+                    state.PortOwnerName = portOwner.Listening ? portOwner.ProcessName : state.PortOwnerName;
+                    state.PortOwnerPid = portOwner.Pid;
+                    state.PortMismatch = false;
+                    state.ManualGroupPresent = true;
+                    state.ManualCurrentNode = currentNode;
+                    state.LastObservedExitIp = probe.ExitIp;
+                    state.LastLatencyMs = probe.LatencyMs;
+                    state.LastProbeUtc = utcNow.ToString("o");
+                    state.LastProbeError = null;
+                    AddEvent("info", "CALIBRATED", "已将锁定基准更新为代理组「" + config.ManualGroupName + "」→ 节点「" + config.LockedNodeName + "」，出口 IP " + config.LockedExitIp + "。", utcNow);
+                    logSink("NETWORK-GUARD CALIBRATED group=" + config.ManualGroupName + " node=" + config.LockedNodeName + " ip=" + config.LockedExitIp);
+                    SaveState();
+                    snapshot = Clone(state);
+                }
             }
             RaiseStateChanged(snapshot);
             return new NetworkGuardActionResult
@@ -2168,7 +2774,16 @@ namespace ClaudeAccountSync
                 if (File.Exists(statePath))
                 {
                     var loaded = json.Deserialize<NetworkGuardState>(File.ReadAllText(statePath, Encoding.UTF8));
-                    if (loaded != null) return loaded;
+                    if (loaded != null)
+                    {
+                        loaded.ConsecutiveRecoverySuccesses = 0;
+                        loaded.AutoUnlockStatus = loaded.Locked
+                            ? (config.Enabled && config.HasBaseline() && config.AutoUnlockEnabled && IsAutoUnlockEligibleReason(loaded.LockReasonCode)
+                                ? "自动解锁待命：重连后将重新核验固定节点与网络稳定性。"
+                                : BuildInactiveAutoUnlockStatus(config, loaded.LockReasonCode))
+                            : null;
+                        return loaded;
+                    }
                 }
             }
             catch { }

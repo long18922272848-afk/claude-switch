@@ -957,6 +957,7 @@ namespace ClaudeAccountSync
             networkGuard = new NetworkGuardService(engine.StateDir, engine.Log);
             networkGuard.StateChanged += OnGuardStateChanged;
             networkGuard.LockdownTriggered += OnGuardLockdown;
+            networkGuard.AutoUnlocked += OnGuardAutoUnlocked;
             networkGuard.StartupGuardRiskDetected += OnGuardStartupRisk;
             usageMonitor.Updated += UsageUpdated;
             emailPrivacy = new EmailPrivacy(engine.StateDir);
@@ -1003,6 +1004,12 @@ namespace ClaudeAccountSync
                 ApplyGuardUi(res.State, false);
                 SetStatus(res.Message);
                 if (!res.Ok && on) RunGuardConfigure();
+            };
+            guardView.AutoUnlockToggled += on =>
+            {
+                NetworkGuardActionResult res = networkGuard.SetAutoUnlockEnabled(on);
+                ApplyGuardUi(res.State, false);
+                SetStatus(res.Message);
             };
             journey.Click += (s, a) => { if (guardLocked) ShowView(2); };
             relayNav = new NavButton("接力记录", "relay") { External = true };
@@ -1250,6 +1257,10 @@ namespace ClaudeAccountSync
             {
                 try { guardAlertDialog.Close(); } catch { }
             }
+            else if (st.Locked && guardAlertDialog != null && !guardAlertDialog.IsDisposed && guardAlertDialog.Visible)
+            {
+                guardAlertDialog.UpdateAlert(st, cfg);
+            }
             SyncGuardPetAlarm(st.Locked, st.LockReason);
         }
 
@@ -1291,6 +1302,21 @@ namespace ClaudeAccountSync
                 SetStatus("【检查站已锁死】" + reason);
                 try { tray.ShowBalloonTip(15000, "Claude 网络已紧急暂停锁死", reason, ToolTipIcon.Error); } catch { }
                 ShowGuardAlert(st);
+            });
+        }
+
+        void OnGuardAutoUnlocked(NetworkGuardState st)
+        {
+            UI(() =>
+            {
+                if (IsDisposed || st == null) return;
+                ApplyGuardUi(st, false);
+                string node = string.IsNullOrWhiteSpace(st.ManualCurrentNode) ? "固定节点" : st.ManualCurrentNode;
+                string ip = string.IsNullOrWhiteSpace(st.LastObservedExitIp) ? "基准 IP" : st.LastObservedExitIp;
+                string msg = "已核实切回固定节点「" + node + "」且网络稳定（出口 " + ip +
+                    (st.LastLatencyMs >= 0 ? " · " + st.LastLatencyMs + " ms" : "") + "），检查站已自动解锁恢复放行。";
+                SetStatus("【检查站已自动解锁】" + msg);
+                try { tray.ShowBalloonTip(8000, "Claude 检查站已自动解锁恢复", msg, ToolTipIcon.Info); } catch { }
             });
         }
 
@@ -1517,8 +1543,11 @@ namespace ClaudeAccountSync
             trayMenu.Items.Add(new ToolStripMenuItem("打开面板", null, (s, a) => ShowPanel()));
             NetworkGuardConfig gcfg = networkGuard.GetConfig();
             NetworkGuardState gs = networkGuard.GetState();
+            string lockedExtra = gs.ConsecutiveRecoverySuccesses > 0
+                ? (" · 稳定核验 " + gs.ConsecutiveRecoverySuccesses + "/" + Math.Max(1, gcfg.AutoUnlockStableCount))
+                : string.Empty;
             string guardLabel = gs.Locked
-                ? "检查站：已暂停锁死（点此查看）"
+                ? ("检查站：已暂停锁死" + lockedExtra + "（点此查看）")
                 : (!gcfg.HasBaseline()
                     ? "检查站：待绑定节点（点此配置）"
                     : (gcfg.Enabled
@@ -2355,6 +2384,7 @@ namespace ClaudeAccountSync
             {
                 networkGuard.StateChanged -= OnGuardStateChanged;
                 networkGuard.LockdownTriggered -= OnGuardLockdown;
+                networkGuard.AutoUnlocked -= OnGuardAutoUnlocked;
                 networkGuard.StartupGuardRiskDetected -= OnGuardStartupRisk;
                 guardTimer.Dispose();
                 if (guardAlertDialog != null && !guardAlertDialog.IsDisposed) guardAlertDialog.Dispose();

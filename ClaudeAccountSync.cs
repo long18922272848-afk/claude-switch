@@ -1126,7 +1126,7 @@ namespace ClaudeAccountSync
                     if (args.Contains("--network-guard-status"))
                     {
                         var guard = new NetworkGuardService(engine.StateDir, engine.Log);
-                        NetworkGuardState st = guard.Tick(args.Contains("--probe"));
+                        NetworkGuardState st = guard.InspectStatus(args.Contains("--probe"));
                         NetworkGuardConfig safeCfg = guard.GetConfig();
                         if (!string.IsNullOrEmpty(safeCfg.MihomoSecret)) safeCfg.MihomoSecret = "***";
                         o.WriteLine(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(new Dictionary<string, object>

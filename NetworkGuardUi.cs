@@ -667,6 +667,7 @@ namespace ClaudeAccountSync
         public readonly Pill SetupBtn = new Pill("配置我的节点", PillKind.Primary);
         public readonly Pill FixStartupBtn = new Pill("一键禁用自启", PillKind.Primary);
         public readonly Toggle AutoGuardToggle = new Toggle("实时自动熔断");
+        public readonly Toggle AutoUnlockToggle = new Toggle("自动解锁");
         public readonly Pill ToggleEventsBtn = new Pill("展开全部记录", PillKind.Quiet);
 
         readonly ToolTip tip = new ToolTip { InitialDelay = 300, ReshowDelay = 120, AutoPopDelay = 15000 };
@@ -745,6 +746,8 @@ namespace ClaudeAccountSync
 
             AutoGuardToggle.Width = Theme.S(136);
             AutoGuardToggle.Checked = false;
+            AutoUnlockToggle.Width = Theme.S(104);
+            AutoUnlockToggle.Checked = true;
 
             ToggleEventsBtn.Height = Theme.S(26);
             ToggleEventsBtn.Font = new Font(Theme.SansFamily, 8.5f);
@@ -753,7 +756,7 @@ namespace ClaudeAccountSync
             Controls.AddRange(new Control[]
             {
                 UnlockBtn, RestoreUnlockBtn, ManualLockBtn, CheckNowBtn,
-                CalibrateBtn, ConfigureBtn, SetupBtn, FixStartupBtn, AutoGuardToggle, ToggleEventsBtn
+                CalibrateBtn, ConfigureBtn, SetupBtn, FixStartupBtn, AutoGuardToggle, AutoUnlockToggle, ToggleEventsBtn
             });
 
             Resize += (s, a) => RecalculateLayout(false);
@@ -781,7 +784,9 @@ namespace ClaudeAccountSync
         {
             BackColor = Theme.Bg;
             ForeColor = Theme.Ink;
-            AutoGuardToggle.BackColor = GuardVisuals.HeroFillColor(animator.LockProgress, !string.IsNullOrWhiteSpace(state.PendingWarning), config.Enabled);
+            Color heroBg = GuardVisuals.HeroFillColor(animator.LockProgress, !string.IsNullOrWhiteSpace(state.PendingWarning), config.Enabled);
+            AutoGuardToggle.BackColor = heroBg;
+            AutoUnlockToggle.BackColor = heroBg;
             ApplyData(config, state, busy, animator);
             Invalidate(true);
         }
@@ -819,12 +824,20 @@ namespace ClaudeAccountSync
             if (locked)
             {
                 heroChipText = "已暂停锁死";
-                latencyChipText = state.TotalKilledConnections > 0 ? ("累计切断 " + state.TotalKilledConnections + " 条") : null;
+                int stableTarget = Math.Max(1, config.AutoUnlockStableCount);
+                if (state.ConsecutiveRecoverySuccesses > 0)
+                    latencyChipText = "稳定核验 " + state.ConsecutiveRecoverySuccesses + "/" + stableTarget;
+                else if (state.TotalKilledConnections > 0)
+                    latencyChipText = "累计切断 " + state.TotalKilledConnections + " 条";
+                else
+                    latencyChipText = null;
                 heroTitleText = "Claude / Anthropic 相关流量已安全锁死";
                 string since = GuardVisuals.FormatLocalTime(state.LockedAtUtc);
                 string code = string.IsNullOrWhiteSpace(state.LockReasonCode) ? "" : ("[" + state.LockReasonCode + "] ");
                 heroDetailText = code + (string.IsNullOrWhiteSpace(state.LockReason) ? "已触发安全熔断。" : state.LockReason) +
                     (string.IsNullOrEmpty(since) ? "" : "（锁死于 " + since + "）");
+                if (!string.IsNullOrWhiteSpace(state.AutoUnlockStatus))
+                    heroDetailText += "\r\n" + state.AutoUnlockStatus;
             }
             else if (!configured)
             {
@@ -1153,6 +1166,7 @@ namespace ClaudeAccountSync
             bool locked = state.Locked;
             Color heroBg = GuardVisuals.HeroFillColor(animator.LockProgress, !locked && config.Enabled && !string.IsNullOrWhiteSpace(state.PendingWarning), config.Enabled);
             SetToggleSurface(AutoGuardToggle, heroBg);
+            SetToggleSurface(AutoUnlockToggle, heroBg);
             SetPillSurface(UnlockBtn, heroBg);
             SetPillSurface(RestoreUnlockBtn, heroBg);
             SetPillSurface(ManualLockBtn, heroBg);
@@ -1213,16 +1227,23 @@ namespace ClaudeAccountSync
                 int shieldSize = Theme.S(66);
                 int heroPad = Theme.S(16);
                 int textLeft = heroPad + shieldSize + Theme.S(16);
-                int toggleW = AutoGuardToggle.Width;
-                int topRowRight = w - heroPad - toggleW - Theme.S(10);
+                int guardToggleW = Theme.S(136);
+                int unlockToggleW = Theme.S(104);
+                int toggleGap = Theme.S(8);
+                int toggleH = Theme.S(26);
+                int togglesTotalW = guardToggleW + toggleGap + unlockToggleW;
+                bool togglesInline = (w - heroPad - togglesTotalW - Theme.S(10)) >= textLeft + Theme.S(210);
+                int topRowRight = togglesInline ? (w - heroPad - togglesTotalW - Theme.S(10)) : (w - heroPad);
                 int textW = Math.Max(Theme.S(180), w - textLeft - heroPad);
+                bool togglesTwoRows = !togglesInline && (unlockToggleW + toggleGap + guardToggleW > w - heroPad - textLeft);
 
                 int titleH = Math.Max(Theme.S(24), heroTitleFont.Height + Theme.S(2));
                 int detailH = Math.Max(Theme.S(22), TextRenderer.MeasureText(g, heroDetailText, bodyFont,
                     new Size(textW, 0), TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height + Theme.S(2));
 
                 int heroTopRowY = y + Theme.S(16);
-                int heroTitleY = heroTopRowY + Theme.S(28);
+                int toggleStackH = togglesInline ? 0 : (togglesTwoRows ? (toggleH * 2 + Theme.S(4) + Theme.S(6)) : (toggleH + Theme.S(6)));
+                int heroTitleY = heroTopRowY + Theme.S(28) + toggleStackH;
                 int heroDetailY = heroTitleY + titleH + Theme.S(5);
 
                 // Arrange action buttons with automatic wrap if narrow.
@@ -1265,7 +1286,26 @@ namespace ClaudeAccountSync
                 heroTextBounds = new Rectangle(textLeft, heroTopRowY, Math.Max(0, topRowRight - textLeft), Theme.S(22));
                 heroTitleBounds = new Rectangle(textLeft, heroTitleY, textW, titleH);
                 heroDetailBounds = new Rectangle(textLeft, heroDetailY, textW, detailH);
-                SetBoundsIfNeeded(AutoGuardToggle, w - heroPad - toggleW, heroTopRowY - Theme.S(2), toggleW, Theme.S(26));
+                if (togglesInline)
+                {
+                    int guardX = w - heroPad - guardToggleW;
+                    int unlockX = guardX - toggleGap - unlockToggleW;
+                    SetBoundsIfNeeded(AutoUnlockToggle, unlockX, heroTopRowY - Theme.S(2), unlockToggleW, toggleH);
+                    SetBoundsIfNeeded(AutoGuardToggle, guardX, heroTopRowY - Theme.S(2), guardToggleW, toggleH);
+                }
+                else if (!togglesTwoRows)
+                {
+                    int toggleRowY = heroTopRowY + Theme.S(26);
+                    SetBoundsIfNeeded(AutoUnlockToggle, textLeft, toggleRowY, unlockToggleW, toggleH);
+                    SetBoundsIfNeeded(AutoGuardToggle, textLeft + unlockToggleW + toggleGap, toggleRowY, guardToggleW, toggleH);
+                }
+                else
+                {
+                    int toggleRowY = heroTopRowY + Theme.S(26);
+                    int availRowW = Math.Max(Theme.S(80), maxRight - textLeft);
+                    SetBoundsIfNeeded(AutoUnlockToggle, textLeft, toggleRowY, Math.Min(unlockToggleW, availRowW), toggleH);
+                    SetBoundsIfNeeded(AutoGuardToggle, textLeft, toggleRowY + toggleH + Theme.S(4), Math.Min(guardToggleW, availRowW), toggleH);
+                }
 
                 y = heroRect.Bottom + gap;
 
@@ -1466,7 +1506,8 @@ namespace ClaudeAccountSync
             {
                 int lx = heroTextBounds.X + chipW + Theme.S(8);
                 int avail = heroTextBounds.Right - lx;
-                if (avail >= Theme.S(56))
+                int chip2W = GuardVisuals.MeasureChipWidth(g, latencyChipText, smallFont, false);
+                if (chip2W <= avail)
                 {
                     Color lInk = locked ? GuardVisuals.DangerInk : Theme.Muted;
                     Color lBg = Theme.Mix(Theme.Surface, lInk, Theme.Dark ? 0.14f : 0.08f);
@@ -1999,6 +2040,7 @@ namespace ClaudeAccountSync
         public event EventHandler ConfigureRequested;
         public event EventHandler FixStartupRequested;
         public event Action<bool> AutoGuardToggled;
+        public event Action<bool> AutoUnlockToggled;
 
         internal GuardScrollHost ScrollContainer { get { return scrollBody; } }
         internal NetworkGuardCanvas Canvas { get { return canvas; } }
@@ -2029,6 +2071,12 @@ namespace ClaudeAccountSync
                 if (suppressToggle) return;
                 var h = AutoGuardToggled;
                 if (h != null) h(canvas.AutoGuardToggle.Checked);
+            };
+            canvas.AutoUnlockToggle.CheckedChanged += (s, a) =>
+            {
+                if (suppressToggle) return;
+                var h = AutoUnlockToggled;
+                if (h != null) h(canvas.AutoUnlockToggle.Checked);
             };
 
             canvas.LayoutHeightChanged += (s, a) => ArrangeCanvas();
@@ -2064,6 +2112,7 @@ namespace ClaudeAccountSync
 
             suppressToggle = true;
             canvas.AutoGuardToggle.Checked = currentConfig.Enabled;
+            canvas.AutoUnlockToggle.Checked = currentConfig.AutoUnlockEnabled;
             suppressToggle = false;
 
             bool warning = !currentState.Locked && currentConfig.Enabled && !string.IsNullOrWhiteSpace(currentState.PendingWarning);
@@ -2228,11 +2277,13 @@ namespace ClaudeAccountSync
         Rectangle reasonCardRect;
         Rectangle reasonTextBounds;
         Rectangle actionsCardRect;
+        readonly Rectangle[] actionLineRects = new Rectangle[3];
+        const string DefaultRecoveryActionLine = "确认已切回固定节点且代理稳定后会自动解锁，也可随时点击「核验并解锁」立即核验";
         string[] actionLines = new[]
         {
             "Clash 已尝试切至 REJECT 并实时切断现存 Claude / Anthropic 连接",
             "锁死期间将持续拦截新的未授权 Claude / Anthropic 出站连接",
-            "请确认代理节点与实测出口 IP 恢复稳定后，再点击「核验并解锁」恢复放行"
+            DefaultRecoveryActionLine
         };
 
         public event EventHandler OpenShieldClicked;
@@ -2242,6 +2293,8 @@ namespace ClaudeAccountSync
         internal bool IsAnimationRunning { get { return animTimer.Enabled; } }
         internal Rectangle ReasonCardBounds { get { return reasonCardRect; } }
         internal Rectangle ActionsCardBounds { get { return actionsCardRect; } }
+        internal string RecoveryActionText { get { return actionLines[2]; } }
+        internal int LayoutPassCount { get; private set; }
 
         protected override void OnHandleCreated(EventArgs e)
         {
@@ -2312,28 +2365,48 @@ namespace ClaudeAccountSync
         public void UpdateAlert(NetworkGuardState state, NetworkGuardConfig config = null)
         {
             if (state == null) return;
-            lockReason = string.IsNullOrWhiteSpace(state.LockReason)
+            string nextReason = string.IsNullOrWhiteSpace(state.LockReason)
                 ? "检测到网络或规则异常，已触发安全暂停锁死。"
                 : state.LockReason;
-            lockCode = string.IsNullOrWhiteSpace(state.LockReasonCode) ? "LOCKDOWN" : state.LockReasonCode;
-            lockedAtText = GuardVisuals.FormatLocalTime(state.LockedAtUtc);
+            string nextCode = string.IsNullOrWhiteSpace(state.LockReasonCode) ? "LOCKDOWN" : state.LockReasonCode;
+            string nextLockedAt = GuardVisuals.FormatLocalTime(state.LockedAtUtc);
 
             string targetGroup = config != null && !string.IsNullOrWhiteSpace(config.GateGroupName)
                 ? ("「" + config.GateGroupName + "」")
                 : (config != null && !string.IsNullOrWhiteSpace(config.ManualGroupName)
                     ? ("「" + config.ManualGroupName + "」")
                     : "目标代理组");
-            actionLines = new[]
-            {
-                "Clash " + targetGroup + " 已切换为 REJECT（若支持）并切断现存 Claude / Anthropic 连接",
-                state.HostsBlackholeActive
-                    ? "系统 hosts 应急黑洞已启用并刷新 DNS，阻断浏览器与本机直连"
-                    : "检查站持续巡检，锁死期间自动切断任何新增 Claude / Anthropic 连接",
-                "请确认代理节点与实测出口 IP 恢复稳定后，再点击「核验并解锁」恢复放行"
-            };
+            string line0 = "Clash " + targetGroup + " 已切换为 REJECT（若支持）并切断现存 Claude / Anthropic 连接";
+            string line1 = state.HostsBlackholeActive
+                ? "系统 hosts 应急黑洞已启用并刷新 DNS，阻断浏览器与本机直连"
+                : "检查站持续巡检，锁死期间自动切断任何新增 Claude / Anthropic 连接";
+            string line2 = string.IsNullOrWhiteSpace(state.AutoUnlockStatus)
+                ? DefaultRecoveryActionLine
+                : state.AutoUnlockStatus;
+            string key = (state.LockedAtUtc ?? "") + "|" + nextCode;
 
-            string key = (state.LockedAtUtc ?? "") + "|" + lockCode;
-            if (lastLockTimeKey != key)
+            bool contentChanged = !string.Equals(lockReason, nextReason, StringComparison.Ordinal) ||
+                !string.Equals(lockCode, nextCode, StringComparison.Ordinal) ||
+                !string.Equals(lockedAtText, nextLockedAt, StringComparison.Ordinal) ||
+                !string.Equals(actionLines[0], line0, StringComparison.Ordinal) ||
+                !string.Equals(actionLines[1], line1, StringComparison.Ordinal) ||
+                !string.Equals(actionLines[2], line2, StringComparison.Ordinal);
+            bool newLock = !string.Equals(lastLockTimeKey, key, StringComparison.Ordinal);
+
+            if (!contentChanged && !newLock)
+            {
+                SyncTimer();
+                return;
+            }
+
+            lockReason = nextReason;
+            lockCode = nextCode;
+            lockedAtText = nextLockedAt;
+            actionLines[0] = line0;
+            actionLines[1] = line1;
+            actionLines[2] = line2;
+
+            if (newLock)
             {
                 lastLockTimeKey = key;
                 animator.TriggerLockEntrance();
@@ -2363,6 +2436,7 @@ namespace ClaudeAccountSync
 
         public void LayoutAlert()
         {
+            LayoutPassCount++;
             int width = Theme.S(532);
             int pad = Theme.S(22);
             int innerW = width - pad * 2;
@@ -2394,18 +2468,41 @@ namespace ClaudeAccountSync
                 reasonTextBounds = new Rectangle(pad + rPad + Theme.S(4), ry + rPad + reasonLabelH + Theme.S(5), reasonTextW, reasonTextH);
 
                 int ay = reasonCardRect.Bottom + Theme.S(12);
-                int lineH = Math.Max(Theme.S(24), smallFont.Height + Theme.S(7));
-                int actionsH = Theme.S(34) + actionLines.Length * lineH + Theme.S(10);
+                int ap = Theme.S(14);
+                int gly = Theme.S(14);
+                int lineLeft = pad + ap + gly + Theme.S(8);
+                int lineW = Math.Max(Theme.S(140), innerW - ap * 2 - gly - Theme.S(8));
+                int minLineH = Math.Max(Theme.S(24), smallFont.Height + Theme.S(7));
+                int twoLineMeasured = TextRenderer.MeasureText(g, "自动解锁核验状态\r\n自动解锁核验状态", smallFont, new Size(lineW, 0),
+                    TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height + Theme.S(6);
+                int stableRecoveryMinH = Math.Max(minLineH, twoLineMeasured);
+                int lineY = ay + Theme.S(33);
+                for (int i = 0; i < actionLines.Length; i++)
+                {
+                    int measured = TextRenderer.MeasureText(g, actionLines[i], smallFont, new Size(lineW, 0),
+                        TextFormatFlags.WordBreak | TextFormatFlags.NoPadding).Height + Theme.S(6);
+                    int lh = Math.Max(i == 2 ? stableRecoveryMinH : minLineH, measured);
+                    actionLineRects[i] = new Rectangle(lineLeft, lineY, lineW, lh);
+                    lineY += lh;
+                }
+                int actionsH = (lineY - ay) + Theme.S(10);
                 actionsCardRect = new Rectangle(pad, ay, innerW, actionsH);
 
                 int btnY = actionsCardRect.Bottom + Theme.S(18);
                 int btnH = Theme.S(34);
-                openShieldBtn.SetBounds(width - pad - Theme.S(122), btnY, Theme.S(122), btnH);
-                unlockBtn.SetBounds(openShieldBtn.Left - Theme.S(8) - Theme.S(104), btnY, Theme.S(104), btnH);
-                closeBtn.SetBounds(pad, btnY, Theme.S(92), btnH);
+                SetBoundsIfChanged(openShieldBtn, width - pad - Theme.S(122), btnY, Theme.S(122), btnH);
+                SetBoundsIfChanged(unlockBtn, openShieldBtn.Left - Theme.S(8) - Theme.S(104), btnY, Theme.S(104), btnH);
+                SetBoundsIfChanged(closeBtn, pad, btnY, Theme.S(92), btnH);
 
-                ClientSize = new Size(width, btnY + btnH + pad);
+                var targetSize = new Size(width, btnY + btnH + pad);
+                if (ClientSize != targetSize) ClientSize = targetSize;
             }
+        }
+
+        static void SetBoundsIfChanged(Control c, int x, int y, int w, int h)
+        {
+            if (c.Left != x || c.Top != y || c.Width != w || c.Height != h)
+                c.SetBounds(x, y, w, h);
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -2466,16 +2563,16 @@ namespace ClaudeAccountSync
                 new Rectangle(actionsCardRect.X + ap, actionsCardRect.Y + Theme.S(10), actionsCardRect.Width - ap * 2, Theme.S(18)),
                 Theme.Ink, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
 
-            int lineH = Math.Max(Theme.S(24), smallFont.Height + Theme.S(7));
             int gly = Theme.S(14);
             for (int i = 0; i < actionLines.Length; i++)
             {
-                int ly = actionsCardRect.Y + Theme.S(33) + i * lineH;
+                Rectangle lr = actionLineRects[i];
                 Color glyInk = i < 2 ? GuardVisuals.DangerInk : GuardVisuals.OkInk;
-                GuardVisuals.DrawActionGlyph(g, new RectangleF(actionsCardRect.X + ap, ly + (lineH - gly) / 2f, gly, gly), i, glyInk);
+                int glyTop = lr.Y + Math.Max(0, (Math.Min(lr.Height, smallFont.Height + Theme.S(7)) - gly) / 2);
+                GuardVisuals.DrawActionGlyph(g, new RectangleF(actionsCardRect.X + ap, glyTop, gly, gly), i, glyInk);
                 TextRenderer.DrawText(g, actionLines[i], smallFont,
-                    new Rectangle(actionsCardRect.X + ap + gly + Theme.S(8), ly, Math.Max(0, actionsCardRect.Width - ap * 2 - gly - Theme.S(8)), lineH),
-                    Theme.Muted, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                    new Rectangle(lr.X, lr.Y + Theme.S(2), lr.Width, Math.Max(0, lr.Height - Theme.S(2))),
+                    i == 2 ? Theme.Ink : Theme.Muted, TextFormatFlags.NoPadding | TextFormatFlags.WordBreak);
             }
         }
 
@@ -2512,6 +2609,7 @@ namespace ClaudeAccountSync
         readonly CheckBox strictNodeCheck = new CheckBox { Text = "严格锁定节点（节点变更立即锁死）", AutoSize = true };
         readonly CheckBox strictIpCheck = new CheckBox { Text = "严格锁定出口 IP（出口 IP 漂移立即锁死）", AutoSize = true };
         readonly CheckBox requireRuleCheck = new CheckBox { Text = "强制要求 Clash 处于 rule（规则）模式", AutoSize = true };
+        readonly CheckBox autoUnlockCheck = new CheckBox { Text = "确认切回固定节点且网络稳定后自动解锁（不主动改节点）", AutoSize = true };
         readonly CheckBox autoStartupCheck = new CheckBox { Text = "启用护盾时自动压制当前用户 Claude/Cowork 自启项", AutoSize = true };
         readonly CheckBox enableNowCheck = new CheckBox { Text = "保存后立即开启实时自动熔断", AutoSize = true };
         readonly Label statusLabel = new Label { AutoEllipsis = true };
@@ -2659,10 +2757,11 @@ namespace ClaudeAccountSync
             strictNodeCheck.Checked = cfg.StrictNodeLock;
             strictIpCheck.Checked = cfg.StrictIpLock;
             requireRuleCheck.Checked = cfg.RequireRuleMode;
+            autoUnlockCheck.Checked = cfg.AutoUnlockEnabled;
             autoStartupCheck.Checked = cfg.AutoEnforceStartupGuard;
             enableNowCheck.Checked = cfg.Enabled || !cfg.HasBaseline();
 
-            CheckBox[] checks = { strictNodeCheck, strictIpCheck, requireRuleCheck, autoStartupCheck, enableNowCheck };
+            CheckBox[] checks = { strictNodeCheck, strictIpCheck, requireRuleCheck, autoUnlockCheck, autoStartupCheck, enableNowCheck };
             for (int i = 0; i < checks.Length; i++)
             {
                 checks[i].ForeColor = Theme.Ink;
@@ -2937,6 +3036,7 @@ namespace ClaudeAccountSync
             cfg.StrictNodeLock = strictNodeCheck.Checked;
             cfg.StrictIpLock = strictIpCheck.Checked;
             cfg.RequireRuleMode = requireRuleCheck.Checked;
+            cfg.AutoUnlockEnabled = autoUnlockCheck.Checked;
             cfg.AutoEnforceStartupGuard = autoStartupCheck.Checked;
             cfg.Enabled = enableNowCheck.Checked;
             cfg.ForbiddenNodes = forbiddenBox.Text
