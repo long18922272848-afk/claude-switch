@@ -20,12 +20,14 @@ namespace ClaudeAccountSync
         public string Directory, IndexFile, Fingerprint;
         public List<KnowledgeFile> Files = new List<KnowledgeFile>();
         public List<string> Warnings = new List<string>();
+        public List<string> ExcludedSkillLinks = new List<string>();
         internal Func<string> SourceIdentity;
         public int SkillCount { get { return Files.Count(f => f.Kind == "skill" || f.Kind == "command"); } }
         public int MemoryCount { get { return Files.Count(f => f.Kind == "memory"); } }
         public int InstructionCount { get { return Files.Count(f => f.Kind == "instruction" || f.Kind == "rule"); } }
         public bool Complete { get { return Warnings.Count == 0; } }
-        public string Summary { get { return "本地 " + SkillCount + " 个 Skills、" + MemoryCount + " 份记忆、" + InstructionCount + " 份项目说明" + (Complete ? "已打包" : "打包不完整"); } }
+        public string ExclusionSummary { get { return ExcludedSkillLinks.Count == 0 ? "" : "（已跳过 " + ExcludedSkillLinks.Count + " 个技能目录链接）"; } }
+        public string Summary { get { return "本地 " + SkillCount + " 个 Skills、" + MemoryCount + " 份记忆、" + InstructionCount + " 份项目说明" + (Complete ? "已打包" : "打包不完整") + ExclusionSummary; } }
     }
 
     // Read-only source capture. The two Desktop profiles already share Claude Code's user/project
@@ -47,12 +49,37 @@ namespace ClaudeAccountSync
         }
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation information);
+        [StructLayout(LayoutKind.Sequential)]
+        struct FileAttributeTagInfo { public FileAttributes Attributes; public uint ReparseTag; }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFile(string path, uint access, FileShare share, IntPtr security,
+            FileMode mode, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out FileAttributeTagInfo info, int size);
+
+        // Inspect the entry itself, never its target. Cloud placeholders and unknown reparse
+        // tags must still block publication, as must failures to read the tag.
+        static bool IsDirectoryLink(string path)
+        {
+            const uint openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
+            const uint mountPoint = 0xA0000003, symbolicLink = 0xA000000C;
+            const int attributeTagInfo = 9;
+            using (var handle = CreateFile(path, 0, FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero,
+                FileMode.Open, openReparsePoint | backupSemantics, IntPtr.Zero))
+            {
+                FileAttributeTagInfo info;
+                if (handle.IsInvalid || !GetFileInformationByHandleEx(handle, attributeTagInfo, out info, Marshal.SizeOf(typeof(FileAttributeTagInfo))))
+                    throw new IOException("无法核验技能目录链接。");
+                return (info.Attributes & FileAttributes.Directory) != 0 && (info.ReparseTag == mountPoint || info.ReparseTag == symbolicLink);
+            }
+        }
         static JavaScriptSerializer Json() { return new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 }; }
         sealed class Item { public KnowledgeFile Info; public byte[] Bytes; }
         sealed class Plan
         {
             public readonly List<Item> Items = new List<Item>();
             public readonly List<string> Warnings = new List<string>();
+            public readonly List<string> ExcludedSkillLinks = new List<string>();
             public readonly HashSet<string> Sources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly HashSet<string> Destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public readonly List<string> Inputs = new List<string>();
@@ -138,7 +165,7 @@ namespace ClaudeAccountSync
             catch (Exception ex) { plan.Warn(ex.Message + " 文件：" + source); }
         }
 
-        static bool Folder(Plan plan, string path)
+        static bool Folder(Plan plan, string path, bool skillEntry = false)
         {
             try
             {
@@ -146,6 +173,15 @@ namespace ClaudeAccountSync
                 try { attrs = File.GetAttributes(path); }
                 catch (FileNotFoundException) { return false; }
                 catch (DirectoryNotFoundException) { return false; }
+                // Only a direct child of the verified skills root can be an external package.
+                // Links within a local package, in memory, or on the root remain errors.
+                if ((attrs & FileAttributes.ReparsePoint) != 0)
+                {
+                    if (!skillEntry || !IsDirectoryLink(path)) throw new IOException("资料路径包含链接或重解析点。");
+                    plan.ExcludedSkillLinks.Add(path);
+                    plan.Inputs.Add("excluded-skill-link|" + path);
+                    return false;
+                }
                 SafePath(path);
                 if ((attrs & FileAttributes.Directory) == 0) throw new IOException("预期资料目录却发现文件。");
                 if (Inside(plan.OutputRoot, path)) throw new IOException("快照输出目录不能位于资料源目录内部。");
@@ -185,7 +221,7 @@ namespace ClaudeAccountSync
                     if (++plan.Visited > MaxFiles * 4) { plan.LimitReached = true; plan.Warn("资料目录过大，未完整打包。"); return; }
                     string name = Path.GetFileName(package);
                     if (name.Equals("synced", StringComparison.OrdinalIgnoreCase) || name == ".git") continue;
-                    if (!Folder(plan, package)) continue;
+                    if (!Folder(plan, package, skillEntry: true)) continue;
                     string skill = Path.Combine(package, "SKILL.md");
                     if (!File.Exists(skill)) continue;
                     Tree(plan, package, relative + "/" + name, "skill", scope + "/" + name, false, 0);
@@ -217,7 +253,8 @@ namespace ClaudeAccountSync
                 plan.Inputs.Add(settings + "|memory=" + Path.GetFullPath(path));
                 return Path.GetFullPath(path);
             }
-            catch (Exception ex) { plan.Warn("无法核验 " + scope + " 自定义记忆配置：" + ex.Message); return null; }
+            // Serializer exceptions may contain the original settings, including private values.
+            catch (Exception ex) { plan.Warn("无法核验 " + scope + " 自定义记忆配置：" + (ex is IOException ? ex.Message : "请检查设置文件的格式和读取权限。")); return null; }
         }
         static Plan Gather(Engine engine, string outputRoot, RelayTask task, string workspaceBoundary)
         {
@@ -303,7 +340,20 @@ namespace ClaudeAccountSync
                 text.AppendLine("\n## 未完成事项\n");
                 foreach (string warning in package.Warnings) text.AppendLine("- " + Display(warning));
             }
+            if (package.ExcludedSkillLinks.Count > 0)
+            {
+                text.AppendLine("\n## 未打包的技能目录链接（未读取目标）\n");
+                foreach (string link in package.ExcludedSkillLinks) text.AppendLine("- " + Display(link));
+            }
             return text.ToString();
+        }
+        static byte[] Manifest(KnowledgePackage package)
+        {
+            // Keep the exact bytes of pre-existing immutable packages with no exclusions.
+            var data = new Dictionary<string, object> { { "version", 1 }, { "fingerprint", package.Fingerprint },
+                { "files", package.Files }, { "warnings", package.Warnings } };
+            if (package.ExcludedSkillLinks.Count > 0) data.Add("excludedSkillLinks", package.ExcludedSkillLinks);
+            return Utf8.GetBytes(Json().Serialize(data));
         }
         static void Validate(KnowledgePackage package, byte[] index, byte[] manifest)
         {
@@ -343,8 +393,7 @@ namespace ClaudeAccountSync
             try
             {
                 byte[] index = Utf8.GetBytes(Index(package));
-                byte[] manifest = Utf8.GetBytes(Json().Serialize(new { version = 1, fingerprint = package.Fingerprint, files = package.Files, warnings = package.Warnings }));
-                Validate(package, index, manifest);
+                Validate(package, index, Manifest(package));
                 return true;
             }
             catch { return false; }
@@ -359,12 +408,12 @@ namespace ClaudeAccountSync
             plan.Warnings.Sort(StringComparer.Ordinal);
             string fingerprint = Identity(plan);
             var package = new KnowledgePackage { Fingerprint = fingerprint, Directory = Path.Combine(outputRoot, fingerprint.Substring(0, 24)),
-                Files = plan.Items.Select(i => i.Info).ToList(), Warnings = plan.Warnings.ToList() };
+                Files = plan.Items.Select(i => i.Info).ToList(), Warnings = plan.Warnings.ToList(), ExcludedSkillLinks = plan.ExcludedSkillLinks.ToList() };
             RelayTask scopeTask = task == null ? null : new RelayTask { Cwd = task.Cwd, TranscriptPath = task.TranscriptPath };
             package.SourceIdentity = () => Identity(Gather(engine, outputRoot, scopeTask, workspaceBoundary));
             package.IndexFile = Path.Combine(package.Directory, "index.md");
             byte[] index = Utf8.GetBytes(Index(package));
-            byte[] manifest = Utf8.GetBytes(Json().Serialize(new { version = 1, fingerprint = package.Fingerprint, files = package.Files, warnings = package.Warnings }));
+            byte[] manifest = Manifest(package);
             if (System.IO.Directory.Exists(package.Directory))
             {
                 Validate(package, index, manifest);

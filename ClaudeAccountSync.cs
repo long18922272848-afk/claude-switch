@@ -1151,11 +1151,15 @@ namespace ClaudeAccountSync
                     if (args.Contains("--knowledge"))
                     {
                         LiveKnowledgeResult live = LiveKnowledge.Refresh(engine);
-                        if (!live.Ready) { o.WriteLine(live.Message); return 1; }
                         KnowledgePackage pack = live.Package;
+                        if (!live.Ready)
+                        {
+                            o.WriteLine(live.Message);
+                            if (pack != null) foreach (string warning in pack.Warnings) o.WriteLine("warning=" + warning);
+                            return 1;
+                        }
                         o.WriteLine(pack.Summary); o.WriteLine("index=" + pack.IndexFile);
-                        foreach (string warning in pack.Warnings) o.WriteLine("warning=" + warning);
-                        if (!pack.Complete) return 1;
+                        foreach (string link in pack.ExcludedSkillLinks) o.WriteLine("excluded-skill-link=" + link);
                     }
                     if (add != null) { Profile p = engine.AddProfile(add); o.WriteLine("added " + p.Name + " " + p.Dir); }
                     if (args.Contains("--list")) engine.LearnIdentities();

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -33,9 +34,98 @@ namespace ClaudeAccountSync
         static void Check(bool ok, string name)
         { if (!ok) throw new Exception("LiveKnowledge fixture failed: " + name); passed++; }
 
+        // mklink /J needs no symbolic-link privilege. Only fixed relative names under the
+        // disposable fixture are used, including the target directory.
+        static void Junction(Fixture f, string relative)
+        {
+            var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                @"/d /c mklink /J " + relative + " vendor")
+                { WorkingDirectory = f.Root, UseShellExecute = false, CreateNoWindow = true };
+            using (var process = Process.Start(start))
+            {
+                process.WaitForExit();
+                if (process.ExitCode != 0) throw new IOException("Fixture junction creation failed.");
+            }
+        }
+
+        static void TestSkillLinks(string temporaryRoot)
+        {
+            var f = new Fixture(temporaryRoot);
+            string memory = f.Write(@"projects\first\memory\MEMORY.md", "first memory");
+            string local = f.Write(@"skills\local\SKILL.md", "local skill");
+            string vendor = Directory.CreateDirectory(Path.Combine(f.Root, "vendor")).FullName;
+            File.WriteAllText(Path.Combine(vendor, "SKILL.md"), "external content");
+            File.WriteAllText(Path.Combine(vendor, ".credentials.json"), "must not be read");
+            LiveKnowledgeResult initial = LiveKnowledge.Refresh(f.Engine);
+            string link = Path.Combine(f.Claude, @"skills\external");
+            Junction(f, @"c\skills\external");
+            LiveKnowledgeResult linked = LiveKnowledge.Refresh(f.Engine);
+            Check(initial.Ready && linked.Ready && linked.Changed && !Knowledge.VerifySources(initial.Package),
+                "adding a linked skill refreshes the exclusion list without blocking publication");
+            var current = f.ReadPointer();
+            Check(current.ExcludedSkillLinks.SequenceEqual(new[] { link }) && File.ReadAllText(current.IndexFile).Contains(link),
+                "linked skill is visible as an exclusion in the pointer and index");
+            Check(current.SkillCount == 1 && current.MemoryCount == 1 && current.Files.Count == 2 &&
+                current.Files.Any(x => x.Source == local) && current.Files.Any(x => x.Source == memory),
+                "external target files do not enter the local knowledge package");
+            var prepared = App.PrepareSwitch(f.Engine, f.Engine.Profiles[0], false);
+            Check(prepared.Knowledge.Complete && prepared.Knowledge.Fingerprint == current.Fingerprint,
+                "switch preparation accepts verified local knowledge with a linked skill excluded");
+            const string session = "11111111-1111-4111-8111-111111111111";
+            string transcript = f.Write(@"projects\first\" + session + ".jsonl", "{}");
+            string input = new JavaScriptSerializer().Serialize(new { hook_event_name = "UserPromptSubmit",
+                cwd = f.Root, session_id = session, transcript_path = transcript });
+            string context = CodeKnowledgeHook.Handle(f.Engine, input, f.Root);
+            Check(context.Contains("first memory") && context.Contains("已跳过 1 个技能目录链接") && !context.Contains("external content"),
+                "scoped hook still delivers current memory and discloses excluded linked skills");
+            File.WriteAllText(Path.Combine(vendor, "SKILL.md"), "new external content");
+            var same = LiveKnowledge.Refresh(f.Engine);
+            Check(same.Ready && !same.Changed && Knowledge.VerifyPackage(same.Package),
+                "external target updates do not invalidate verified local content");
+            File.WriteAllText(memory, "new memory");
+            LiveKnowledgeResult updated = LiveKnowledge.Refresh(f.Engine);
+            Check(updated.Ready && updated.Changed && updated.Package.MemoryCount == 1,
+                "memory updates continue with an external skill installed");
+            Directory.Delete(link);
+            Check(!Knowledge.VerifySources(updated.Package) && File.Exists(Path.Combine(vendor, "SKILL.md")),
+                "removing a link invalidates membership and leaves the target intact");
+            f.Write(@"skills\external\SKILL.md", "now a local skill");
+            LiveKnowledgeResult localAgain = LiveKnowledge.Refresh(f.Engine);
+            Check(localAgain.Ready && localAgain.Changed && localAgain.Package.SkillCount == 2 && localAgain.Package.ExcludedSkillLinks.Count == 0,
+                "a real package replacing the link is captured");
+            string lastGood = File.ReadAllText(f.Current);
+            Junction(f, @"c\skills\local\resources");
+            var nested = LiveKnowledge.Refresh(f.Engine);
+            Check(!nested.Ready && !nested.Package.Complete && File.ReadAllText(f.Current) == lastGood,
+                "nested skill resource junctions still block publication and preserve the last valid index");
+            bool stopped = false;
+            try { App.PrepareSwitch(f.Engine, f.Engine.Profiles[0], false); }
+            catch (IOException ex) { stopped = ex.Message == nested.Message; }
+            Check(stopped, "switch preparation still refuses an incomplete local package");
+            Directory.Delete(Path.Combine(f.Claude, @"skills\local\resources"));
+            Junction(f, @"c\projects\first\memory\linked");
+            var badMemory = LiveKnowledge.Refresh(f.Engine);
+            Check(!badMemory.Ready && !badMemory.Package.Complete && File.ReadAllText(f.Current) == lastGood,
+                "linked memory remains a blocking warning");
+            Directory.Delete(Path.Combine(f.Claude, @"projects\first\memory\linked"));
+            f.Write("settings.json", "{invalid: private-fixture-value");
+            var badSettings = LiveKnowledge.Refresh(f.Engine);
+            Check(!badSettings.Ready && !badSettings.Package.Warnings.Any(w => w.Contains("private-fixture-value")) &&
+                File.ReadAllText(f.Current) == lastGood, "settings parse errors do not expose private settings in diagnostics");
+
+            f = new Fixture(temporaryRoot);
+            Directory.CreateDirectory(Path.Combine(f.Root, "vendor"));
+            Junction(f, @"c\skills");
+            var linkedRoot = LiveKnowledge.Refresh(f.Engine);
+            Check(!linkedRoot.Ready && !linkedRoot.Package.Complete && !File.Exists(f.Current),
+                "a linked skills root cannot be treated as an empty local collection");
+            Directory.Delete(Path.Combine(f.Claude, "skills"));
+        }
+
         public static int Run(string temporaryRoot)
         {
             passed = 0;
+            TestSkillLinks(temporaryRoot);
             var f = new Fixture(temporaryRoot);
             string memory = f.Write(@"projects\first\memory\MEMORY.md", "first memory");
             string skill = f.Write(@"skills\sample\SKILL.md", "first skill");

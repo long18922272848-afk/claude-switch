@@ -573,13 +573,16 @@ namespace ClaudeAccountSync
                 int pad = Theme.S(20);
                 var head = new Label { Text = "记忆与 Skills 一起带走", AutoSize = true, Font = new Font(Theme.SerifFamily, 16f),
                     ForeColor = Theme.Ink, Location = new Point(pad, pad) };
-                string body = pack.Summary + "\r\n\r\n本地自动更新：面板每 5 秒检查变化，替换“当前版本”索引；新增、修改、删除都会重新核验，不再只保存历史快照。\r\n\r\n" +
+                string body = pack.Summary;
+                if (!pack.Complete) body += "\r\n\r\n未更新索引，以下问题会阻止自动接力。\r\n• " + string.Join("\r\n• ", pack.Warnings.Take(30));
+                if (pack.ExcludedSkillLinks.Count > 0)
+                    body += "\r\n\r\n以下技能目录是链接，未读取或打包其目标。\r\n• " + string.Join("\r\n• ", pack.ExcludedSkillLinks.Take(30));
+                body += "\r\n\r\n本地自动更新：面板每 5 秒检查变化，核验通过后更新当前索引。\r\n\r\n" +
                     "Code 最新资料：通过会话开始/发送消息前的读取入口，给两个账号提供当前项目记忆和最新 Skills 目录。旧会话中已用过的同名 Skill，要在再次使用前重读最新正文。此过程不代发消息，不执行任务。\r\n\r\n" +
                     "云端 Claude / Cowork：记忆、Skills 和账号权限各自独立。本地打包不会上传到另一个云端账号。\r\n" +
                     "云端记忆：从原账号导出记忆文本，再到目标账号的 Your Claude → Start import 导入，完成后核对内容。\r\n" +
                     "云端 Skills：在目标账号的 Customize → Skills 上传原始 Skill ZIP 包。\r\n\r\n" +
                     "共享本地资料的变更继续保存在原目录；资料包是交接快照，不会反向覆盖原文件。";
-                if (!pack.Complete) body += "\r\n\r\n需要处理（资料未完整保存时不会自动续跑）：\r\n• " + string.Join("\r\n• ", pack.Warnings.Take(30));
                 var text = new TextBox { Text = Present(owner, body), Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
                     BackColor = Theme.Surface, ForeColor = Theme.Ink, BorderStyle = BorderStyle.FixedSingle,
                     Location = new Point(pad, Theme.S(64)), Size = new Size(f.ClientSize.Width - pad * 2, Theme.S(308)), AccessibleName = "记忆与 Skills 同步范围" };
@@ -2195,9 +2198,9 @@ namespace ClaudeAccountSync
                 try
                 {
                     LiveKnowledgeResult live = LiveKnowledge.Refresh(engine);
-                    if (!live.Ready) throw new IOException(live.Message);
                     KnowledgePackage pack = live.Package;
-                    UI(() => { SetStatus(pack.Summary); Dialog.ShowKnowledge(this, pack); });
+                    if (!live.Ready && (pack == null || pack.Complete)) throw new IOException(live.Message);
+                    UI(() => { SetStatus(live.Ready ? pack.Summary : live.Message); Dialog.ShowKnowledge(this, pack); });
                 }
                 finally { UI(() => knowledgeBtn.Enabled = !switching); }
             }, true);

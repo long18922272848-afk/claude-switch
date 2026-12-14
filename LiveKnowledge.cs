@@ -24,6 +24,7 @@ namespace ClaudeAccountSync
         public string Fingerprint, PackageDirectory, IndexFile, UpdatedUtc;
         public int SkillCount, MemoryCount, InstructionCount;
         public List<KnowledgeFile> Files;
+        public List<string> ExcludedSkillLinks;
     }
 
     static class LiveKnowledge
@@ -99,7 +100,8 @@ namespace ClaudeAccountSync
         {
             return new LiveKnowledgePointer { Fingerprint = package.Fingerprint, PackageDirectory = package.Directory,
                 IndexFile = package.IndexFile, UpdatedUtc = time, SkillCount = package.SkillCount,
-                MemoryCount = package.MemoryCount, InstructionCount = package.InstructionCount, Files = package.Files };
+                MemoryCount = package.MemoryCount, InstructionCount = package.InstructionCount, Files = package.Files,
+                ExcludedSkillLinks = package.ExcludedSkillLinks };
         }
 
         public static LiveKnowledgeResult Refresh(Engine engine)
@@ -134,7 +136,7 @@ namespace ClaudeAccountSync
             KnowledgePackage package = result.Package = Knowledge.Capture(engine, root);
             if (!package.Complete)
             {
-                result.Message = "本地记忆与 Skills 未完整读取，保留上次最新索引。";
+                result.Message = "本地记忆与 Skills 未完整读取，已保留上次索引。请在“记忆与 Skills”查看详情。";
                 return result;
             }
             if (!Knowledge.VerifyPackage(package) || !Knowledge.VerifySources(package))
@@ -171,7 +173,7 @@ namespace ClaudeAccountSync
             { AtomicWrite(current, next); result.Changed = true; }
             result.Ready = true;
             result.Message = (result.Changed ? "最新本地资料已更新：" : "最新本地资料已核验：") +
-                package.SkillCount + " 个 Skills、" + package.MemoryCount + " 份记忆、" + package.InstructionCount + " 份项目说明。";
+                package.SkillCount + " 个 Skills、" + package.MemoryCount + " 份记忆、" + package.InstructionCount + " 份项目说明" + package.ExclusionSummary + "。";
             return result;
         }
     }
